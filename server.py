@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["mcp>=1.2,<2", "httpx", "pypdfium2", "pillow"]
 # ///
-"""Read-only Canvas LMS MCP server (it only writes to ~/Downloads/Canvas). Token comes from the macOS Keychain; it is only ever sent to CANVAS_BASE_URL."""
+"""Read-only Canvas LMS MCP server (it only writes saved files to ~/Downloads/Canvas and its file index to ~/.cache/canvas-mcp). Token comes from the macOS Keychain; it is only ever sent to CANVAS_BASE_URL."""
 import base64
 import fcntl
 import functools
@@ -558,7 +558,8 @@ def canvas_get(path: str, params: dict | None = None):
 
 @mcp.tool()
 def find_files(query: str = "", course_id: int | None = None, refresh: bool = False) -> list:
-    """Find course files by name in modules and discussion/announcement attachments, across all courses or one.
+    """Find course files by name in modules, pages linked from modules, and discussion/announcement attachments,
+    across all courses or one.
 
     query: words that must all appear in the file name or its found_in (module name and section header),
     case-insensitive, so "week 3" or "lecture 5" works; empty lists every file. Each file is listed once.
@@ -568,8 +569,8 @@ def find_files(query: str = "", course_id: int | None = None, refresh: bool = Fa
     Searches a local index of every course file, shared by all sessions, so it answers instantly. The index refreshes
     itself in the background when older than 10 minutes; a course answered from an older index says so in
     "indexed_minutes_ago", and an index older than 12 hours is fetched again first. A file uploaded since can be
-    missing: pass refresh=True when the user says something was just added or a file they expect isn't found
-    (that waits a few seconds for Canvas).
+    missing: pass refresh=True when the user says something was just added or a file they expect isn't found.
+    With refresh=True also pass course_id whenever the course is known: ~2 s for one course, ~20 s for all.
     Returns one entry per course with matches: {course, course_id, files: [{file_id, name, found_in}]}.
     A course that could not be searched right now has "error" instead of "files"; ask again later.
     Pass a result's file_id to read_file to read it, or to save_file to save it to the user's Mac.
