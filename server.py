@@ -43,6 +43,7 @@ IMAGE_LONG_SIDE = 1500  # px; keeps handwriting legible and stays under Claude's
 CACHE_SECONDS = 600  # the file index is refreshed in the background once it is older than 10 minutes
 INDEX_FILE = os.path.expanduser("~/.cache/canvas-mcp/index.json")  # survives restarts, so searches never wait on Canvas
 MAX_RESULTS = 150  # files per search; all 650+ at once (~120k chars) is more than Claude Code accepts from a tool
+KEEP_FRESH_SECONDS = 3600  # while a server runs, it refreshes the index at least this often (~300 light requests)
 MAX_INDEX_AGE = 12 * 3600  # an index older than this (e.g. overnight) is fetched again before answering
 RETRY_WAITS = (1, 3)  # seconds to wait before retrying a throttled request
 MAX_XML_BYTES = 100 * 1024 * 1024  # unpacked XML in one .pptx/.docx; real decks are a few MB
@@ -71,12 +72,26 @@ def check_path(path: str) -> str:
     return path
 
 
-def next_link(header: str | None) -> str | None:
+def next_link(header: str | None, rel: str = "next") -> str | None:
     for part in (header or "").split(","):
-        url, _, rel = part.partition(";")
-        if 'rel="next"' in rel:
+        url, _, r = part.partition(";")
+        if f'rel="{rel}"' in r:
             return url.strip()[1:-1]
     return None
+
+
+def page_urls(header: str | None) -> list[str] | None:
+    """All remaining page URLs when Canvas numbers its pages (next=page=2 ... last=page=N), else None.
+    Numbered pages can be fetched at once instead of one after another."""
+    nxt, last = next_link(header), next_link(header, "last")
+    m, n = (re.search(r"([?&]page=)(\d+)", u or "") for u in (nxt, last))
+    if not (m and n) or nxt[:m.start(2)] + nxt[m.end(2):] != last[:n.start(2)] + last[n.end(2):]:
+        return None
+    pages = range(int(m[2]), min(int(n[2]), MAX_PAGES) + 1)
+    return [nxt[:m.start(2)] + str(i) + nxt[m.end(2):] for i in pages]
+
+
+LIST_POOL = ThreadPoolExecutor(8)  # pages 2..N of one list; its tasks never wait on other tasks, so no deadlock
 
 
 @functools.cache  # read once per server start, so a Keychain access prompt (if enabled) shows at most once
@@ -101,19 +116,31 @@ def _fetch(client, url: str, **kw) -> httpx.Response:
     return r
 
 
+@functools.cache
+def canvas_client() -> httpx.Client:
+    """One client for the whole server: it keeps connections open, so requests skip a new TLS handshake each.
+    Thread-safe; its pool caps how many requests reach Canvas at once."""
+    return httpx.Client(headers={"Authorization": f"Bearer {keychain_token()}"}, timeout=30,
+                        limits=httpx.Limits(max_connections=24, max_keepalive_connections=24))
+
+
 def get(path: str, params: dict | None = None):
-    token = keychain_token()
     host = urlparse(BASE).netloc
-    with httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=30) as client:
-        r = _fetch(client, BASE + check_path(path), params={"per_page": 100, **(params or {})})
-        data = r.json()
-        # Canvas paginates lists via the Link header; follow it, but only on the same host.
-        for _ in range(MAX_PAGES - 1):
-            nxt = next_link(r.headers.get("link"))
-            if not isinstance(data, list) or not nxt or urlparse(nxt).netloc != host:
-                break
-            r = _fetch(client, nxt)
-            data += r.json()
+    client = canvas_client()
+    r = _fetch(client, BASE + check_path(path), params={"per_page": 100, **(params or {})})
+    data = r.json()
+    urls = page_urls(r.headers.get("link")) if isinstance(data, list) else None
+    if urls and all(urlparse(u).netloc == host for u in urls):
+        for page in LIST_POOL.map(lambda u: _fetch(client, u).json(), urls):
+            data += page
+        return data
+    # Canvas paginates lists via the Link header; follow it, but only on the same host.
+    for _ in range(MAX_PAGES - 1):
+        nxt = next_link(r.headers.get("link"))
+        if not isinstance(data, list) or not nxt or urlparse(nxt).netloc != host:
+            break
+        r = _fetch(client, nxt)
+        data += r.json()
     return data
 
 
@@ -202,7 +229,9 @@ def is_hidden(e: httpx.HTTPStatusError) -> bool:
     return e.response.status_code in HIDDEN and "rate limit exceeded" not in e.response.text.lower()
 
 
-PAGE_POOL = ThreadPoolExecutor(6)  # page fetches shared by all courses; more would trip Canvas's throttling
+# Fetches shared by all courses. 16 at once measured ~480 of Canvas's 700 rate budget left; 32 left ~240,
+# too little when two sessions build at once.
+PAGE_POOL = ThreadPoolExecutor(16)
 
 
 def page_body(course_id: int, url: str) -> str:
@@ -217,6 +246,16 @@ def page_body(course_id: int, url: str) -> str:
 def course_files(course_id: int):
     """Yield (found_in, name, file_id) for files in a course's modules, pages linked from modules,
     and discussion/announcement attachments."""
+    def topics(params):
+        try:
+            return get(f"/api/v1/courses/{course_id}/discussion_topics", params)
+        except httpx.HTTPStatusError as e:
+            if not is_hidden(e):
+                raise
+            return []
+    # start discussions and announcements now: they're slow (~1 s each) and don't depend on the modules
+    lists = [(kind, PAGE_POOL.submit(topics, params))
+             for kind, params in (("discussion", {}), ("announcement", {"only_announcements": "true"}))]
     try:
         modules = get(f"/api/v1/courses/{course_id}/modules", {"include[]": "items"})
     except httpx.HTTPStatusError as e:
@@ -241,16 +280,9 @@ def course_files(course_id: int):
     for (where, _), body in zip(pages, bodies):
         for text, fid in page_links(body):
             yield where, text or f"file {fid}", fid
-    for params in ({}, {"only_announcements": "true"}):
-        try:
-            topics = get(f"/api/v1/courses/{course_id}/discussion_topics", params)
-        except httpx.HTTPStatusError as e:
-            if not is_hidden(e):
-                raise
-            continue
-        for t in topics:
+    for kind, future in lists:
+        for t in future.result():
             for a in t.get("attachments") or []:
-                kind = "announcement" if params else "discussion"
                 yield f"{kind}: {t.get('title')}", a.get("display_name", ""), a.get("id")
 
 
@@ -370,6 +402,17 @@ def refresh_in_background() -> None:
     if not _refreshing.locked():
         _bg = threading.Thread(target=refresh_all, daemon=True)
         _bg.start()
+
+
+def keep_fresh() -> None:
+    """While Claude is open, refresh the index hourly, so no search ever waits for a rebuild
+    (e.g. after leaving the app open overnight). Checks the clock every minute, so it also catches up right after sleep;
+    the refresh lock means only one session's server does it."""
+    while True:
+        time.sleep(60)
+        load_index()
+        if _index["courses"] is None or time.time() - _index["courses"][0] > KEEP_FRESH_SECONDS:
+            refresh_in_background()
 
 
 def short_error(e: Exception) -> str:
@@ -704,6 +747,11 @@ if __name__ == "__main__":
             except ValueError:
                 pass
         assert next_link('<https://a/api/v1/x?page=2>; rel="next", <https://a/api/v1/x?page=9>; rel="last"') == "https://a/api/v1/x?page=2"
+        L = '<https://x/a?only=1&page=2&per_page=100>; rel="next", <https://x/a?only=1&page=1&per_page=100>; rel="first", <https://x/a?only=1&page=5&per_page=100>; rel="last"'
+        assert page_urls(L) == [f"https://x/a?only=1&page={i}&per_page=100" for i in (2, 3, 4, 5)]
+        assert page_urls('<https://x/a?page=bookmark:abc>; rel="next"') is None  # bookmark pagination: follow one by one
+        assert page_urls('<https://x/a?page=2>; rel="next", <https://x/b?page=9>; rel="last"') is None
+        assert len(page_urls('<https://x/a?page=2>; rel="next", <https://x/a?page=99>; rel="last"')) == MAX_PAGES - 1
         assert next_link('<https://a/x?page=9>; rel="last"') is None and next_link(None) is None
         assert is_canvas_url(BASE + "/files/1/download?verifier=x")
         assert not is_canvas_url("https://evil.example/files/1") and not is_canvas_url("http://" + urlparse(BASE).netloc + "/x")
@@ -946,6 +994,27 @@ if __name__ == "__main__":
         assert calls.count("/api/v1/courses/1/modules") == 1, calls
         assert ids("kept") == [80]
 
+        # keep_fresh: refreshes once the index is over an hour old, not before
+        class Stop(Exception):
+            pass
+        def refresh_in_background():
+            raise Stop
+        real_sleep, time.sleep = time.sleep, lambda s: None
+        _index["courses"] = [time.time() - KEEP_FRESH_SECONDS + 600, []]
+        def ticks(n):
+            for _ in range(n):
+                yield
+            _index["courses"][0] -= 1200  # now over an hour old: the next check must refresh
+            yield
+            raise AssertionError("keep_fresh didn't refresh an index over an hour old")
+        tick = ticks(3)
+        time.sleep = lambda s: next(tick)
+        try:
+            keep_fresh()
+        except Stop:
+            assert time.time() - _index["courses"][0] > KEEP_FRESH_SECONDS
+        time.sleep = real_sleep
+
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
         print("selftest ok", pyexpat.EXPAT_VERSION)
@@ -953,4 +1022,5 @@ if __name__ == "__main__":
         load_index()
         if is_stale(_index["courses"]):
             refresh_in_background()  # warm up while Claude is still starting, so the first search is instant
+        threading.Thread(target=keep_fresh, daemon=True).start()
         mcp.run()
