@@ -319,7 +319,8 @@ def office_text(el) -> str:
     if tag in ("sSup", "sSub", "sSubSup"):
         return part("e") + (f"_({part('sub')})" if tag != "sSup" else "") + (f"^({part('sup')})" if tag != "sSub" else "")
     if tag == "rad":
-        return f"sqrt({part('e')})" if not part("deg") else f"({part('e')})^(1/({part('deg')}))"
+        e, deg = part("e"), part("deg")  # once each: repeated calls would double the work per nesting level
+        return f"sqrt({e})" if not deg else f"({e})^(1/({deg}))"
     if tag == "d":  # brackets: Office stores the characters as properties, not as text
         pr = _child(el, "dPr")
         es = [office_text(c) for c in el if _local(c) == "e"]
@@ -349,18 +350,23 @@ def xml_paragraphs(xml: bytes) -> list[str]:
 
 def read_office(name: str, data: bytes) -> str:
     """Text of a .pptx (per slide, in presentation order) or a .docx."""
-    z = zipfile.ZipFile(io.BytesIO(data))
-    # zipfile never unpacks more than an entry's declared size, so capping the declared total stops zip bombs
-    if sum(i.file_size for i in z.infolist() if i.filename.endswith((".xml", ".rels"))) > MAX_XML_BYTES:
-        raise RuntimeError(f"{name} unpacks to over {MAX_XML_BYTES // 2**20} MB of text; use save_file instead")
+    z, left = zipfile.ZipFile(io.BytesIO(data)), [MAX_XML_BYTES]
+
+    def read(part: str) -> bytes:
+        # zipfile never unpacks more than an entry's declared size, so budgeting declared sizes stops zip bombs
+        left[0] -= z.getinfo(part).file_size
+        if left[0] < 0:
+            raise RuntimeError(f"{name} unpacks to over {MAX_XML_BYTES // 2**20} MB of text; use save_file instead")
+        return z.read(part)
+
     if "word/document.xml" in z.namelist():
-        return f"# {name}\n\n" + "\n\n".join(xml_paragraphs(z.read("word/document.xml")))
+        return f"# {name}\n\n" + "\n\n".join(xml_paragraphs(read("word/document.xml")))
     # Slide files keep their number when slides are moved, so the order comes from presentation.xml.
-    rels = {r.get("Id"): r.get("Target") for r in ET.fromstring(z.read("ppt/_rels/presentation.xml.rels"))}
+    rels = {r.get("Id"): r.get("Target") for r in ET.fromstring(read("ppt/_rels/presentation.xml.rels"))}
     rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
-    ids = [s.get(rid) for s in ET.fromstring(z.read("ppt/presentation.xml")).iter() if s.tag.endswith("}sldId")]
+    ids = [s.get(rid) for s in ET.fromstring(read("ppt/presentation.xml")).iter() if s.tag.endswith("}sldId")]
     paths = [rels[i].lstrip("/") if rels[i].startswith("/") else "ppt/" + rels[i] for i in ids]
-    text = {p: "\n".join(xml_paragraphs(z.read(p))) for p in set(paths)}  # a slide listed twice is read once
+    text = {p: "\n".join(xml_paragraphs(read(p))) for p in set(paths)}  # a slide listed twice is read once
     return f"# {name}\n\n" + "\n\n".join(f"--- slide {n} ---\n{text[p]}" for n, p in enumerate(paths, 1))
 
 
@@ -607,6 +613,10 @@ if __name__ == "__main__":
         ole = ('<w:document xmlns:w="w" xmlns:v="v"><w:body><w:p><w:r><w:t>NWC = </w:t></w:r><w:r><w:object><v:shapetype>'
                '<v:formulas><v:f eqn="if lineDrawn"/></v:formulas></v:shapetype></w:object></w:r></w:p></w:body></w:document>')
         assert xml_paragraphs(ole.encode()) == ["NWC =  [embedded object]"], xml_paragraphs(ole.encode())
+        deep = "".join(f"<m:rad><m:deg>{r(i)}</m:deg><m:e>" for i in range(40)) + r("x") + "</m:e></m:rad>" * 40
+        t0 = time.monotonic()
+        assert xml_paragraphs(f'<a:p {A} {M}><m:oMath>{deep}</m:oMath></a:p>'.encode())[0].startswith("((((")
+        assert time.monotonic() - t0 < 1  # 40 nested roots: linear work, not 2^40
 
         # files linked from a module page are found, with the link text as name
         assert page_links('<p><a class="x" href="/courses/1/files/42?verifier=v&amp;wrap=1" title="t">Slides <b>&amp;</b> notes.pptx</a>'
