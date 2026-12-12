@@ -3,13 +3,16 @@
 # dependencies = ["mcp>=1.2,<2", "httpx", "pypdfium2", "pillow"]
 # ///
 """Read-only Canvas LMS MCP server (it only writes to ~/Downloads/Canvas). Token comes from the macOS Keychain; it is only ever sent to CANVAS_BASE_URL."""
+import base64
 import functools
 import io
+import json
 import logging
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 import xml.etree.ElementTree as ET
@@ -22,6 +25,7 @@ from urllib.parse import urlparse
 import httpx
 import pypdfium2 as pdfium
 from mcp.server.fastmcp import FastMCP, Image
+from mcp.types import Icon
 
 BASE = os.environ.get("CANVAS_BASE_URL", "https://canvas.uva.nl").rstrip("/")
 MAX_PAGES = 10
@@ -35,12 +39,26 @@ BLOCK_TAGS = {"p", "div", "br", "li", "tr", "ul", "ol", "table", "h1", "h2", "h3
 IMAGE_PAGES = 10  # page images per read_file call; each costs roughly 2k tokens
 IMAGE_LONG_SIDE = 1500  # px; keeps handwriting legible and stays under Claude's 1568 px image limit
 
-CACHE_SECONDS = 600  # find_files reuses a course's file list for 10 minutes; a full walk of all courses takes ~45 s
+CACHE_SECONDS = 600  # the file index is refreshed in the background once it is older than 10 minutes
+INDEX_FILE = os.path.expanduser("~/.cache/canvas-mcp/index.json")  # survives restarts, so searches never wait on Canvas
+RETRY_WAITS = (1, 3)  # seconds to wait before retrying a throttled request
 MAX_XML_BYTES = 100 * 1024 * 1024  # unpacked XML in one .pptx/.docx; real decks are a few MB
 HIDDEN = (401, 403, 404)  # Canvas hides this part of the course from students: a lasting answer, safe to cache as "no files"
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines print every URL, signed download tokens included
-mcp = FastMCP("canvas")
+def icons() -> list[Icon]:
+    """The connector's icon (icon.png / icon.svg next to this file), sent as data URIs with the server info."""
+    here, out = os.path.dirname(os.path.abspath(__file__)), []
+    for file, mime, size in (("icon.png", "image/png", "256x256"), ("icon.svg", "image/svg+xml", "any")):
+        try:
+            with open(os.path.join(here, file), "rb") as f:
+                out.append(Icon(src=f"data:{mime};base64,{base64.b64encode(f.read()).decode()}", mimeType=mime, sizes=[size]))
+        except OSError:
+            pass  # a missing icon file must never stop the server
+    return out
+
+
+mcp = FastMCP("canvas", icons=icons())
 
 
 def check_path(path: str) -> str:
@@ -69,20 +87,29 @@ def keychain_token() -> str:
     return r.stdout.strip()
 
 
+def _fetch(client, url: str, **kw) -> httpx.Response:
+    """GET that waits and retries when throttled: 429, or Canvas's own 403 saying "Rate Limit Exceeded"."""
+    for wait in RETRY_WAITS + (None,):
+        r = client.get(url, **kw)
+        if wait is None or not (r.status_code == 429 or r.status_code == 403 and "rate limit" in r.text.lower()):
+            break
+        time.sleep(wait)
+    r.raise_for_status()
+    return r
+
+
 def get(path: str, params: dict | None = None):
     token = keychain_token()
     host = urlparse(BASE).netloc
     with httpx.Client(headers={"Authorization": f"Bearer {token}"}, timeout=30) as client:
-        r = client.get(BASE + check_path(path), params={"per_page": 100, **(params or {})})
-        r.raise_for_status()
+        r = _fetch(client, BASE + check_path(path), params={"per_page": 100, **(params or {})})
         data = r.json()
         # Canvas paginates lists via the Link header; follow it, but only on the same host.
         for _ in range(MAX_PAGES - 1):
             nxt = next_link(r.headers.get("link"))
             if not isinstance(data, list) or not nxt or urlparse(nxt).netloc != host:
                 break
-            r = client.get(nxt)
-            r.raise_for_status()
+            r = _fetch(client, nxt)
             data += r.json()
     return data
 
@@ -172,6 +199,18 @@ def is_hidden(e: httpx.HTTPStatusError) -> bool:
     return e.response.status_code in HIDDEN and "rate limit exceeded" not in e.response.text.lower()
 
 
+PAGE_POOL = ThreadPoolExecutor(6)  # page fetches shared by all courses; more would trip Canvas's throttling
+
+
+def page_body(course_id: int, url: str) -> str:
+    try:
+        return get(f"/api/v1/courses/{course_id}/pages/{url}").get("body") or ""
+    except httpx.HTTPStatusError as e:
+        if not is_hidden(e):
+            raise
+        return ""
+
+
 def course_files(course_id: int):
     """Yield (found_in, name, file_id) for files in a course's modules, pages linked from modules,
     and discussion/announcement attachments."""
@@ -195,13 +234,8 @@ def course_files(course_id: int):
             elif it.get("type") == "Page" and it.get("page_url"):
                 pages.append((f"{where} > page: {it.get('title')}", it["page_url"]))
     # Weekly pages often link slides that are in no module (UvA: hundreds of files across courses).
-    for where, url in pages:
-        try:
-            body = get(f"/api/v1/courses/{course_id}/pages/{url}").get("body") or ""
-        except httpx.HTTPStatusError as e:
-            if not is_hidden(e):
-                raise
-            continue
+    bodies = PAGE_POOL.map(page_body, [course_id] * len(pages), [url for _, url in pages])
+    for (where, _), body in zip(pages, bodies):
         for text, fid in page_links(body):
             yield where, text or f"file {fid}", fid
     for params in ({}, {"only_announcements": "true"}):
@@ -217,16 +251,70 @@ def course_files(course_id: int):
                 yield f"{kind}: {t.get('title')}", a.get("display_name", ""), a.get("id")
 
 
-_file_cache: dict[int, tuple[float, list]] = {}
+# The file index: courses -> [fetched_at, courses]; files -> {course_id: [fetched_at, [(found_in, name, file_id)]]}.
+# Searches read it locally; Canvas is only asked when a course has never been indexed or refresh=True.
+_index: dict = {"courses": None, "files": {}}
+_save_lock, _refreshing = threading.Lock(), threading.Lock()
+_bg: threading.Thread | None = None
 
 
-def cached_course_files(course_id: int) -> list:
-    hit = _file_cache.get(course_id)
-    if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
-        return hit[1]
-    files = list(course_files(course_id))  # raises on temporary errors, so only complete lists get cached
-    _file_cache[course_id] = (time.monotonic(), files)
-    return files
+def load_index() -> None:
+    try:
+        with open(INDEX_FILE) as f:
+            d = json.load(f)
+        _index["courses"] = d["courses"]
+        _index["files"] = {int(k): [t, [tuple(x) for x in v]] for k, (t, v) in d["files"].items()}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # no index yet, or a broken one: it is rebuilt from Canvas
+
+
+def save_index() -> None:
+    with _save_lock:
+        os.makedirs(os.path.dirname(INDEX_FILE), exist_ok=True)
+        tmp = f"{INDEX_FILE}.{os.getpid()}.tmp"  # other sessions run their own server on the same file
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump({"courses": _index["courses"], "files": {str(k): v for k, v in list(_index["files"].items())}}, f)
+        os.replace(tmp, INDEX_FILE)  # atomic: a reader never sees half a file
+
+
+def is_stale(entry) -> bool:
+    return entry is None or time.time() - entry[0] > CACHE_SECONDS
+
+
+def fetch_courses() -> None:
+    _index["courses"] = [time.time(), list_courses()]
+
+
+def fetch_course(course_id: int) -> str | None:
+    """Index one course; returns an error line instead of raising. course_files raises on temporary errors,
+    so a failed fetch keeps the course's previous files instead of replacing them with "none"."""
+    try:
+        _index["files"][course_id] = [time.time(), list(course_files(course_id))]
+        return None
+    except httpx.HTTPError as e:
+        return short_error(e)
+
+
+def refresh_all() -> None:
+    """Rebuild the whole index. Runs in the background, one at a time; failures keep the last good index."""
+    if not _refreshing.acquire(blocking=False):
+        return
+    try:
+        fetch_courses()
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(fetch_course, [c["id"] for c in _index["courses"][1]]))
+        save_index()
+    except Exception as e:  # e.g. offline: keep the last good index; the next search starts another refresh
+        logging.getLogger("canvas").warning("background index refresh failed: %s", short_error(e))
+    finally:
+        _refreshing.release()
+
+
+def refresh_in_background() -> None:
+    global _bg
+    if not _refreshing.locked():
+        _bg = threading.Thread(target=refresh_all, daemon=True)
+        _bg.start()
 
 
 def short_error(e: Exception) -> str:
@@ -236,13 +324,6 @@ def short_error(e: Exception) -> str:
             return "Canvas is limiting requests right now; try again in a minute"
         return f"Canvas answered {e.response.status_code} {e.response.reason_phrase}"
     return (str(e).splitlines() or [type(e).__name__])[0]
-
-
-def try_course_files(course_id: int) -> tuple[list, str | None]:
-    try:
-        return cached_course_files(course_id), None
-    except httpx.HTTPError as e:
-        return [], short_error(e)
 
 
 def file_id_from(file: int | str) -> int:
@@ -422,36 +503,51 @@ def canvas_get(path: str, params: dict | None = None):
 
 
 @mcp.tool()
-def find_files(query: str = "", course_id: int | None = None) -> list:
+def find_files(query: str = "", course_id: int | None = None, refresh: bool = False) -> list:
     """Find course files by name in modules and discussion/announcement attachments, across all courses or one.
 
     query: words that must all appear in the file name or its found_in (module name and section header),
     case-insensitive, so "week 3" or "lecture 5" works; empty lists every file. Each file is listed once.
     Words match independently: "week 3" also finds "Lecture 3" in week 2, so check found_in and keep only the files the
     user meant before reading or saving them.
-    Results are cached for 10 minutes. Names vary per course (e.g. "Week 2a.pptx" for a lecture), so try other words if needed.
+    Names vary per course (e.g. "Week 2a.pptx" for a lecture), so try other words if needed.
+    Searches a local index of every course file, so it answers instantly; the index refreshes itself in the background
+    when older than 10 minutes. A file uploaded in the last few minutes can be missing: pass refresh=True when the
+    user says something was just added, or a file they expect isn't found (that waits ~10-20 s for Canvas).
     Returns one entry per course with matches: {course, course_id, files: [{file_id, name, found_in}]}.
     A course that could not be searched right now has "error" instead of "files"; ask again later.
     Pass a result's file_id to read_file to read it, or to save_file to save it to the user's Mac.
     """
     # each word must start a word in the text, and a number must end there: "3" matches "Week 3" and "3A", not "13" or "2026"
     words = [re.compile(r"\b" + re.escape(w) + (r"(?!\d)" if w[-1].isdigit() else "")) for w in query.lower().split()]
-    courses = [c for c in list_courses() if course_id in (None, c["id"])]
+    if not refresh and _bg is not None and _bg.is_alive() and (
+            _index["courses"] is None or any(c["id"] not in _index["files"] for c in _index["courses"][1])):
+        _bg.join(120)  # the first build is already running (startup warm-up): wait for it rather than fetch twice
+    if refresh or _index["courses"] is None:
+        fetch_courses()
+    courses = [c for c in _index["courses"][1] if course_id in (None, c["id"])]
+    need = [c["id"] for c in courses if refresh or c["id"] not in _index["files"]]
+    errors = {}
+    if need:  # never indexed (first run, new course) or asked for: fetch now, in parallel
+        with ThreadPoolExecutor(8) as pool:
+            errors = {cid: err for cid, err in zip(need, pool.map(fetch_course, need)) if err}
+        save_index()
+    if is_stale(_index["courses"]) or any(is_stale(_index["files"].get(c["id"])) for c in courses):
+        refresh_in_background()  # answer from the index now; the next search sees the update
     out, seen = [], set()
-    with ThreadPoolExecutor(8) as pool:
-        for c, (files, err) in zip(courses, pool.map(try_course_files, [c["id"] for c in courses])):
-            if err:
-                out.append({"course": c["name"], "course_id": c["id"], "error": f"could not be searched: {err}"})
+    for c in courses:
+        if c["id"] in errors:
+            out.append({"course": c["name"], "course_id": c["id"], "error": f"could not be searched: {errors[c['id']]}"})
+            continue
+        hits = []
+        for where, name, fid in _index["files"].get(c["id"], [0, []])[1]:
+            text = f"{name} {where}".lower().replace("_", " ")  # "Lecture_2_x.pdf" has no word breaks otherwise
+            if fid in seen or not all(w.search(text) for w in words):
                 continue
-            hits = []
-            for where, name, fid in files:
-                text = f"{name} {where}".lower().replace("_", " ")  # "Lecture_2_x.pdf" has no word breaks otherwise
-                if fid in seen or not all(w.search(text) for w in words):
-                    continue
-                seen.add(fid)
-                hits.append({"file_id": fid, "name": name, "found_in": where})
-            if hits:
-                out.append({"course": c["name"], "course_id": c["id"], "files": hits})
+            seen.add(fid)
+            hits.append({"file_id": fid, "name": name, "found_in": where})
+        if hits:
+            out.append({"course": c["name"], "course_id": c["id"], "files": hits})
     return out
 
 
@@ -631,6 +727,19 @@ if __name__ == "__main__":
         except RuntimeError as e:
             assert "unpacks to over" in str(e)
 
+        INDEX_FILE = os.path.join(tempfile.mkdtemp(), "index.json")  # never touch the real index
+        RETRY_WAITS = (0, 0)
+        req = httpx.Request("GET", BASE + "/x")
+        class Client:  # hands out canned responses
+            def __init__(self, *codes): self.r = [httpx.Response(c, request=req, text="Rate Limit Exceeded" if c == 403 else "[1]") for c in codes]
+            def get(self, url, **kw): return self.r.pop(0)
+        assert _fetch(Client(403, 429, 200), "u").json() == [1]  # throttled twice, then served
+        try:
+            _fetch(Client(403, 403, 403), "u")
+            raise AssertionError("gave up silently")
+        except httpx.HTTPStatusError as e:
+            assert "Rate Limit" in e.response.text
+
         # course_files tracks the section header; find_files matches it and lists each file once
         fake = {"/api/v1/courses/1/modules": [{"name": "Week 3", "items": [
             {"type": "SubHeader", "title": "Lecture 5: Cash"}, {"type": "File", "title": "sheets.pdf", "content_id": 7},
@@ -643,7 +752,7 @@ if __name__ == "__main__":
         assert hits == [{"course": "C", "course_id": 1, "files": [{"file_id": 7, "name": "sheets.pdf", "found_in": "module: Week 3 > Lecture 5: Cash"}]}], hits
         assert ids("") == [7, 8]
         fake["/api/v1/courses/1/modules"].append({"name": "Week 7", "items": [{"type": "File", "title": "Lecture_13 2025.pdf", "content_id": 9}]})
-        _file_cache.clear()
+        _index.update(courses=None, files={})
         assert ids("week 3 lect") == [7, 8]
         assert ids("3") == [7, 8]  # not "13", not "2025"
         assert ids("lecture 13") == [9]
@@ -660,15 +769,15 @@ if __name__ == "__main__":
                 raise http_error(*status[cid]) if isinstance(status[cid], tuple) else http_error(status[cid])
             return fake.get(path, [])
         list_courses = lambda: [{"id": 1, "name": "C"}, {"id": 2, "name": "Hidden"}, {"id": 3, "name": "Down"}, {"id": 4, "name": "Busy"}]
-        _file_cache.clear()
+        _index.update(courses=None, files={})
         got = find_files("week 7")
         assert got == [{"course": "C", "course_id": 1, "files": [{"file_id": 9, "name": "Lecture_13 2025.pdf", "found_in": "module: Week 7"}]},
                        {"course": "Down", "course_id": 3, "error": "could not be searched: Canvas answered 503 Service Unavailable"},
                        {"course": "Busy", "course_id": 4, "error": "could not be searched: Canvas is limiting requests right now; try again in a minute"}], got
-        assert _file_cache[2][1] == [] and 3 not in _file_cache and 4 not in _file_cache  # throttling isn't "hidden"
+        assert _index["files"][2][1] == [] and 3 not in _index["files"] and 4 not in _index["files"]  # throttling isn't "hidden"
         del status[4]
         del status[3]  # Canvas is back: course 3 is fetched again instead of served from cache
-        assert [g["course"] for g in find_files("")] == ["C"] and 3 in _file_cache
+        assert [g["course"] for g in find_files("")] == ["C"] and 3 in _index["files"]
         assert short_error(http_error(404)) == "Canvas answered 404 Not Found" and short_error(ValueError("a\nb")) == "a"
 
         fake = {"/api/v1/courses/1/modules": [{"name": "Week 1", "items": [
@@ -681,12 +790,51 @@ if __name__ == "__main__":
                 raise http_error(403)
             return fake.get(path, [])
         list_courses = lambda: [{"id": 1, "name": "C"}]
-        _file_cache.clear()
+        _index.update(courses=None, files={})
         assert find_files("") == [{"course": "C", "course_id": 1, "files": [
             {"file_id": 1, "name": "a.pdf", "found_in": "module: Week 1"},
             {"file_id": 2, "name": "clip.pptx", "found_in": "module: Week 1 > page: Week 1 page"}]}]
+
+        # the index survives a restart: a new server answers from disk without asking Canvas
+        save_index()
+        before = find_files("")
+        _index.update(courses=None, files={})
+        load_index()
+        def get(path, params=None):
+            raise AssertionError(f"asked Canvas for {path}")
+        assert find_files("") == before
+        assert oct(os.stat(INDEX_FILE).st_mode & 0o777) == "0o600"
+
+        # stale index: answer at once from the old data, refresh in the background, then show the new data
+        fake["/api/v1/courses/1/modules"][0]["items"].append({"type": "File", "title": "new.pdf", "content_id": 3})
+        def get(path, params=None):
+            if path.endswith("/pages/lk"):
+                raise http_error(403)
+            return fake.get(path, [])
+        _index["files"][1][0] = 0  # pretend it was indexed long ago
+        assert ids("new") == []
+        _bg.join(5)
+        assert ids("new") == [3] and not is_stale(_index["files"][1])
+        fake["/api/v1/courses/1/modules"][0]["items"].append({"type": "File", "title": "newer.pdf", "content_id": 4})
+        assert ids("newer") == [] and ids("newer") == []  # fresh index: no refresh yet
+        assert [f["file_id"] for g in find_files("newer", refresh=True) for f in g["files"]] == [4]  # forced
+
+        # a search during the first build waits for it instead of fetching every course a second time
+        calls = []
+        def get(path, params=None):
+            calls.append(path)
+            time.sleep(0.05)
+            if path.endswith("/pages/lk"):
+                raise http_error(403)
+            return fake.get(path, [])
+        _index.update(courses=None, files={})
+        refresh_in_background()
+        assert ids("newer") == [4] and calls.count("/api/v1/courses/1/modules") == 1, calls
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
         print("selftest ok", pyexpat.EXPAT_VERSION)
     else:
+        load_index()
+        if is_stale(_index["courses"]):
+            refresh_in_background()  # warm up while Claude is still starting, so the first search is instant
         mcp.run()
