@@ -4,6 +4,7 @@
 # ///
 """Read-only Canvas LMS MCP server (it only writes to ~/Downloads/Canvas). Token comes from the macOS Keychain; it is only ever sent to CANVAS_BASE_URL."""
 import base64
+import fcntl
 import functools
 import io
 import json
@@ -41,6 +42,7 @@ IMAGE_LONG_SIDE = 1500  # px; keeps handwriting legible and stays under Claude's
 
 CACHE_SECONDS = 600  # the file index is refreshed in the background once it is older than 10 minutes
 INDEX_FILE = os.path.expanduser("~/.cache/canvas-mcp/index.json")  # survives restarts, so searches never wait on Canvas
+MAX_INDEX_AGE = 12 * 3600  # an index older than this (e.g. overnight) is fetched again before answering
 RETRY_WAITS = (1, 3)  # seconds to wait before retrying a throttled request
 MAX_XML_BYTES = 100 * 1024 * 1024  # unpacked XML in one .pptx/.docx; real decks are a few MB
 HIDDEN = (401, 403, 404)  # Canvas hides this part of the course from students: a lasting answer, safe to cache as "no files"
@@ -252,33 +254,70 @@ def course_files(course_id: int):
 
 
 # The file index: courses -> [fetched_at, courses]; files -> {course_id: [fetched_at, [(found_in, name, file_id)]]}.
-# Searches read it locally; Canvas is only asked when a course has never been indexed or refresh=True.
+# Searches read it locally. Every session's server shares the file: whoever refreshes writes it, the others reload it.
 _index: dict = {"courses": None, "files": {}}
+_index_mtime = [0.0]  # mtime of the index file as last read or written by this server
 _save_lock, _refreshing = threading.Lock(), threading.Lock()
+_attempted: dict[int, float] = {}  # course -> last background fetch, so a failing course isn't retried on every search
 _bg: threading.Thread | None = None
 
 
-def load_index() -> None:
+def _read_index_file() -> dict | None:
     try:
         with open(INDEX_FILE) as f:
             d = json.load(f)
+        return {"courses": d["courses"], "files": {int(k): [t, [tuple(x) for x in v]] for k, (t, v) in d["files"].items()}}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None  # no index yet, or a broken one: it is rebuilt from Canvas
+
+
+def _merge(d: dict) -> None:
+    """Take every entry of d that is newer than ours."""
+    if d["courses"] and (_index["courses"] is None or d["courses"][0] > _index["courses"][0]):
         _index["courses"] = d["courses"]
-        _index["files"] = {int(k): [t, [tuple(x) for x in v]] for k, (t, v) in d["files"].items()}
-    except (OSError, ValueError, KeyError, TypeError):
-        pass  # no index yet, or a broken one: it is rebuilt from Canvas
+    for cid, entry in d["files"].items():
+        mine = _index["files"].get(cid)
+        if mine is None or entry[0] > mine[0]:
+            _index["files"][cid] = entry
+
+
+def load_index() -> None:
+    """Pick up the index file if another server changed it since we last saw it (otherwise just a stat)."""
+    try:
+        mtime = os.stat(INDEX_FILE).st_mtime
+    except OSError:
+        return
+    if mtime != _index_mtime[0]:
+        d = _read_index_file()
+        if d:
+            _merge(d)
+        _index_mtime[0] = mtime
 
 
 def save_index() -> None:
+    """Merge with the file, then replace it atomically; a lock file keeps two servers from writing at once."""
     with _save_lock:
         os.makedirs(os.path.dirname(INDEX_FILE), exist_ok=True)
-        tmp = f"{INDEX_FILE}.{os.getpid()}.tmp"  # other sessions run their own server on the same file
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump({"courses": _index["courses"], "files": {str(k): v for k, v in list(_index["files"].items())}}, f)
-        os.replace(tmp, INDEX_FILE)  # atomic: a reader never sees half a file
+        with open(INDEX_FILE + ".write-lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            d = _read_index_file()
+            if d:
+                _merge(d)  # never overwrite a newer entry another session wrote meanwhile
+            tmp = f"{INDEX_FILE}.{os.getpid()}.tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump({"courses": _index["courses"], "files": {str(k): v for k, v in list(_index["files"].items())}}, f)
+            os.replace(tmp, INDEX_FILE)  # atomic: a reader never sees half a file
+            _index_mtime[0] = os.stat(INDEX_FILE).st_mtime
 
 
 def is_stale(entry) -> bool:
+    """Older than 10 minutes: still answered from, but refreshed in the background."""
     return entry is None or time.time() - entry[0] > CACHE_SECONDS
+
+
+def too_old(entry) -> bool:
+    """Older than MAX_INDEX_AGE (or missing): a search fetches it from Canvas first instead of answering from it."""
+    return entry is None or time.time() - entry[0] > MAX_INDEX_AGE
 
 
 def fetch_courses() -> None:
@@ -296,15 +335,30 @@ def fetch_course(course_id: int) -> str | None:
 
 
 def refresh_all() -> None:
-    """Rebuild the whole index. Runs in the background, one at a time; failures keep the last good index."""
+    """Refresh the stale parts of the index. Runs in the background: one per server, and one across all servers."""
     if not _refreshing.acquire(blocking=False):
         return
     try:
-        fetch_courses()
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(fetch_course, [c["id"] for c in _index["courses"][1]]))
-        save_index()
-    except Exception as e:  # e.g. offline: keep the last good index; the next search starts another refresh
+        os.makedirs(os.path.dirname(INDEX_FILE), exist_ok=True)
+        with open(INDEX_FILE + ".refresh-lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # another session's server is refreshing; searches here reload its result from the file
+            load_index()  # it may have just finished a refresh
+            changed = is_stale(_index["courses"])
+            if changed:
+                fetch_courses()
+            now = time.time()
+            todo = [c["id"] for c in _index["courses"][1]
+                    if is_stale(_index["files"].get(c["id"])) and now - _attempted.get(c["id"], 0) > CACHE_SECONDS]
+            _attempted.update(dict.fromkeys(todo, now))
+            if todo:
+                with ThreadPoolExecutor(8) as pool:
+                    list(pool.map(fetch_course, todo))
+            if changed or todo:
+                save_index()
+    except Exception as e:  # e.g. offline: keep the last good index
         logging.getLogger("canvas").warning("background index refresh failed: %s", short_error(e))
     finally:
         _refreshing.release()
@@ -511,24 +565,27 @@ def find_files(query: str = "", course_id: int | None = None, refresh: bool = Fa
     Words match independently: "week 3" also finds "Lecture 3" in week 2, so check found_in and keep only the files the
     user meant before reading or saving them.
     Names vary per course (e.g. "Week 2a.pptx" for a lecture), so try other words if needed.
-    Searches a local index of every course file, so it answers instantly; the index refreshes itself in the background
-    when older than 10 minutes. A file uploaded in the last few minutes can be missing: pass refresh=True when the
-    user says something was just added, or a file they expect isn't found (that waits ~10-20 s for Canvas).
+    Searches a local index of every course file, shared by all sessions, so it answers instantly. The index refreshes
+    itself in the background when older than 10 minutes; a course answered from an older index says so in
+    "indexed_minutes_ago", and an index older than 12 hours is fetched again first. A file uploaded since can be
+    missing: pass refresh=True when the user says something was just added or a file they expect isn't found
+    (that waits a few seconds for Canvas).
     Returns one entry per course with matches: {course, course_id, files: [{file_id, name, found_in}]}.
     A course that could not be searched right now has "error" instead of "files"; ask again later.
     Pass a result's file_id to read_file to read it, or to save_file to save it to the user's Mac.
     """
     # each word must start a word in the text, and a number must end there: "3" matches "Week 3" and "3A", not "13" or "2026"
     words = [re.compile(r"\b" + re.escape(w) + (r"(?!\d)" if w[-1].isdigit() else "")) for w in query.lower().split()]
-    if not refresh and _bg is not None and _bg.is_alive() and (
-            _index["courses"] is None or any(c["id"] not in _index["files"] for c in _index["courses"][1])):
-        _bg.join(120)  # the first build is already running (startup warm-up): wait for it rather than fetch twice
-    if refresh or _index["courses"] is None:
+    load_index()  # another session's server may have refreshed the shared index
+    if not refresh and _bg is not None and _bg.is_alive() and (too_old(_index["courses"])
+            or any(too_old(_index["files"].get(c["id"])) for c in _index["courses"][1])):
+        _bg.join(120)  # a build is already running (e.g. startup warm-up): wait for it rather than fetch twice
+    if refresh or too_old(_index["courses"]):
         fetch_courses()
     courses = [c for c in _index["courses"][1] if course_id in (None, c["id"])]
-    need = [c["id"] for c in courses if refresh or c["id"] not in _index["files"]]
+    need = [c["id"] for c in courses if refresh or too_old(_index["files"].get(c["id"]))]
     errors = {}
-    if need:  # never indexed (first run, new course) or asked for: fetch now, in parallel
+    if need:  # never indexed, older than MAX_INDEX_AGE, or asked for: fetch now, in parallel
         with ThreadPoolExecutor(8) as pool:
             errors = {cid: err for cid, err in zip(need, pool.map(fetch_course, need)) if err}
         save_index()
@@ -547,7 +604,9 @@ def find_files(query: str = "", course_id: int | None = None, refresh: bool = Fa
             seen.add(fid)
             hits.append({"file_id": fid, "name": name, "found_in": where})
         if hits:
-            out.append({"course": c["name"], "course_id": c["id"], "files": hits})
+            entry = _index["files"][c["id"]]
+            age = {"indexed_minutes_ago": int((time.time() - entry[0]) / 60)} if is_stale(entry) else {}
+            out.append({"course": c["name"], "course_id": c["id"], **age, "files": hits})
     return out
 
 
@@ -728,6 +787,12 @@ if __name__ == "__main__":
             assert "unpacks to over" in str(e)
 
         INDEX_FILE = os.path.join(tempfile.mkdtemp(), "index.json")  # never touch the real index
+        def reset_index():
+            _index.update(courses=None, files={})
+            _attempted.clear()
+            _index_mtime[0] = 0
+            if os.path.exists(INDEX_FILE):
+                os.remove(INDEX_FILE)
         RETRY_WAITS = (0, 0)
         req = httpx.Request("GET", BASE + "/x")
         class Client:  # hands out canned responses
@@ -752,7 +817,7 @@ if __name__ == "__main__":
         assert hits == [{"course": "C", "course_id": 1, "files": [{"file_id": 7, "name": "sheets.pdf", "found_in": "module: Week 3 > Lecture 5: Cash"}]}], hits
         assert ids("") == [7, 8]
         fake["/api/v1/courses/1/modules"].append({"name": "Week 7", "items": [{"type": "File", "title": "Lecture_13 2025.pdf", "content_id": 9}]})
-        _index.update(courses=None, files={})
+        reset_index()
         assert ids("week 3 lect") == [7, 8]
         assert ids("3") == [7, 8]  # not "13", not "2025"
         assert ids("lecture 13") == [9]
@@ -769,7 +834,7 @@ if __name__ == "__main__":
                 raise http_error(*status[cid]) if isinstance(status[cid], tuple) else http_error(status[cid])
             return fake.get(path, [])
         list_courses = lambda: [{"id": 1, "name": "C"}, {"id": 2, "name": "Hidden"}, {"id": 3, "name": "Down"}, {"id": 4, "name": "Busy"}]
-        _index.update(courses=None, files={})
+        reset_index()
         got = find_files("week 7")
         assert got == [{"course": "C", "course_id": 1, "files": [{"file_id": 9, "name": "Lecture_13 2025.pdf", "found_in": "module: Week 7"}]},
                        {"course": "Down", "course_id": 3, "error": "could not be searched: Canvas answered 503 Service Unavailable"},
@@ -790,7 +855,7 @@ if __name__ == "__main__":
                 raise http_error(403)
             return fake.get(path, [])
         list_courses = lambda: [{"id": 1, "name": "C"}]
-        _index.update(courses=None, files={})
+        reset_index()
         assert find_files("") == [{"course": "C", "course_id": 1, "files": [
             {"file_id": 1, "name": "a.pdf", "found_in": "module: Week 1"},
             {"file_id": 2, "name": "clip.pptx", "found_in": "module: Week 1 > page: Week 1 page"}]}]
@@ -799,6 +864,7 @@ if __name__ == "__main__":
         save_index()
         before = find_files("")
         _index.update(courses=None, files={})
+        _index_mtime[0] = 0
         load_index()
         def get(path, params=None):
             raise AssertionError(f"asked Canvas for {path}")
@@ -811,10 +877,14 @@ if __name__ == "__main__":
             if path.endswith("/pages/lk"):
                 raise http_error(403)
             return fake.get(path, [])
-        _index["files"][1][0] = 0  # pretend it was indexed long ago
-        assert ids("new") == []
+        _index["files"][1][0] = time.time() - CACHE_SECONDS - 60  # stale, but under MAX_INDEX_AGE
+        assert ids("new") == [] and find_files("a.pdf")[0]["indexed_minutes_ago"] == 11
         _bg.join(5)
         assert ids("new") == [3] and not is_stale(_index["files"][1])
+        assert "indexed_minutes_ago" not in find_files("a.pdf")[0]
+        fake["/api/v1/courses/1/modules"][0]["items"].append({"type": "File", "title": "overnight.pdf", "content_id": 5})
+        _index["files"][1][0] = time.time() - MAX_INDEX_AGE - 1  # too old to answer from: fetched before answering
+        assert ids("overnight") == [5]
         fake["/api/v1/courses/1/modules"][0]["items"].append({"type": "File", "title": "newer.pdf", "content_id": 4})
         assert ids("newer") == [] and ids("newer") == []  # fresh index: no refresh yet
         assert [f["file_id"] for g in find_files("newer", refresh=True) for f in g["files"]] == [4]  # forced
@@ -827,9 +897,42 @@ if __name__ == "__main__":
             if path.endswith("/pages/lk"):
                 raise http_error(403)
             return fake.get(path, [])
-        _index.update(courses=None, files={})
+        reset_index()
         refresh_in_background()
         assert ids("newer") == [4] and calls.count("/api/v1/courses/1/modules") == 1, calls
+
+        # servers share the index: a newer entry written by another session is picked up, never overwritten
+        _bg.join(5)
+        d = json.load(open(INDEX_FILE))
+        d["files"]["1"] = [time.time() + 5, [["module: X", "from-other-session.pdf", 77]]]
+        json.dump(d, open(INDEX_FILE + ".other", "w"))
+        os.replace(INDEX_FILE + ".other", INDEX_FILE)
+        assert ids("other session") == [77]
+        _index["files"][1] = [time.time(), [("module: X", "older.pdf", 78)]]  # older than the file's entry
+        save_index()
+        assert json.load(open(INDEX_FILE))["files"]["1"][1][0][2] == 77
+        # while another server holds the refresh lock, this one doesn't hit Canvas at all
+        calls.clear()
+        _index["files"][1][0] = time.time() - CACHE_SECONDS - 60
+        with open(INDEX_FILE + ".refresh-lock", "a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            refresh_all()
+        assert calls == [], calls
+        # a course whose background refresh failed keeps its old files and isn't retried on every search
+        reset_index()
+        def get(path, params=None):
+            calls.append(path)
+            if path == "/api/v1/courses/1/modules":
+                raise http_error(503)
+            return fake.get(path, [])
+        _index["courses"] = [time.time(), [{"id": 1, "name": "C"}]]
+        _index["files"][1] = [time.time() - CACHE_SECONDS - 60, [("module: X", "kept.pdf", 80)]]
+        calls.clear()
+        refresh_all()
+        refresh_all()
+        assert calls.count("/api/v1/courses/1/modules") == 1, calls
+        assert ids("kept") == [80]
+
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
         print("selftest ok", pyexpat.EXPAT_VERSION)
