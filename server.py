@@ -43,7 +43,6 @@ IMAGE_LONG_SIDE = 1500  # px; keeps handwriting legible and stays under Claude's
 CACHE_SECONDS = 600  # the file index is refreshed in the background once it is older than 10 minutes
 INDEX_FILE = os.path.expanduser("~/.cache/canvas-mcp/index.json")  # survives restarts, so searches never wait on Canvas
 MAX_RESULTS = 150  # files per search; all 650+ at once (~120k chars) is more than Claude Code accepts from a tool
-KEEP_FRESH_SECONDS = 3600  # while a server runs, it refreshes the index at least this often (~300 light requests)
 MAX_INDEX_AGE = 12 * 3600  # an index older than this (e.g. overnight) is fetched again before answering
 RETRY_WAITS = (1, 3)  # seconds to wait before retrying a throttled request
 MAX_XML_BYTES = 100 * 1024 * 1024  # unpacked XML in one .pptx/.docx; real decks are a few MB
@@ -403,16 +402,6 @@ def refresh_in_background() -> None:
         _bg = threading.Thread(target=refresh_all, daemon=True)
         _bg.start()
 
-
-def keep_fresh() -> None:
-    """While Claude is open, refresh the index hourly, so no search ever waits for a rebuild
-    (e.g. after leaving the app open overnight). Checks the clock every minute, so it also catches up right after sleep;
-    the refresh lock means only one session's server does it."""
-    while True:
-        time.sleep(60)
-        load_index()
-        if _index["courses"] is None or time.time() - _index["courses"][0] > KEEP_FRESH_SECONDS:
-            refresh_in_background()
 
 
 def short_error(e: Exception) -> str:
@@ -1003,27 +992,6 @@ if __name__ == "__main__":
         assert calls.count("/api/v1/courses/1/modules") == 1, calls
         assert ids("kept") == [80]
 
-        # keep_fresh: refreshes once the index is over an hour old, not before
-        class Stop(Exception):
-            pass
-        def refresh_in_background():
-            raise Stop
-        real_sleep, time.sleep = time.sleep, lambda s: None
-        _index["courses"] = [time.time() - KEEP_FRESH_SECONDS + 600, []]
-        def ticks(n):
-            for _ in range(n):
-                yield
-            _index["courses"][0] -= 1200  # now over an hour old: the next check must refresh
-            yield
-            raise AssertionError("keep_fresh didn't refresh an index over an hour old")
-        tick = ticks(3)
-        time.sleep = lambda s: next(tick)
-        try:
-            keep_fresh()
-        except Stop:
-            assert time.time() - _index["courses"][0] > KEEP_FRESH_SECONDS
-        time.sleep = real_sleep
-
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
         print("selftest ok", pyexpat.EXPAT_VERSION)
@@ -1031,5 +999,4 @@ if __name__ == "__main__":
         load_index()
         if is_stale(_index["courses"]):
             refresh_in_background()  # warm up while Claude is still starting, so the first search is instant
-        threading.Thread(target=keep_fresh, daemon=True).start()
         mcp.run()
