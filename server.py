@@ -15,6 +15,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urlparse
 
@@ -35,6 +36,8 @@ IMAGE_PAGES = 10  # page images per read_file call; each costs roughly 2k tokens
 IMAGE_LONG_SIDE = 1500  # px; keeps handwriting legible and stays under Claude's 1568 px image limit
 
 CACHE_SECONDS = 600  # find_files reuses a course's file list for 10 minutes; a full walk of all courses takes ~45 s
+MAX_XML_BYTES = 100 * 1024 * 1024  # unpacked XML in one .pptx/.docx; real decks are a few MB
+HIDDEN = (401, 403, 404)  # Canvas hides this part of the course from students: a lasting answer, safe to cache as "no files"
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines print every URL, signed download tokens included
 mcp = FastMCP("canvas")
@@ -156,26 +159,57 @@ def clean_html(data):
     return data
 
 
+FILE_LINK = re.compile(r'<a\b[^>]*?href="[^"]*?/files/(\d+)[^"]*"[^>]*>(.*?)</a>', re.S | re.I)
+
+
+def page_links(html: str) -> list[tuple[str, int]]:
+    """(link text, file id) for each Canvas file linked from a page's HTML."""
+    return [(unescape(re.sub(r"<[^>]+>", "", text)).strip(), int(fid)) for fid, text in FILE_LINK.findall(html)]
+
+
+def is_hidden(e: httpx.HTTPStatusError) -> bool:
+    """A lasting "students can't see this" answer. Canvas also throttles with 403, but says "Rate Limit Exceeded"."""
+    return e.response.status_code in HIDDEN and "rate limit exceeded" not in e.response.text.lower()
+
+
 def course_files(course_id: int):
-    """Yield (found_in, name, file_id) for files in a course's modules and discussion/announcement attachments."""
+    """Yield (found_in, name, file_id) for files in a course's modules, pages linked from modules,
+    and discussion/announcement attachments."""
     try:
         modules = get(f"/api/v1/courses/{course_id}/modules", {"include[]": "items"})
-    except httpx.HTTPStatusError:
+    except httpx.HTTPStatusError as e:
+        if not is_hidden(e):
+            raise  # e.g. 429 or 5xx: temporary, so it must not be cached as "no files"
         modules = []
+    pages = []
     for m in modules:
         # Canvas leaves out "items" for big modules; fetch them separately then.
         items = m["items"] if "items" in m else get(urlparse(m["items_url"]).path)
         section = ""  # the module's text header above a file, e.g. "Lecture 3: The accounting cycle"
         for it in items:
+            where = f"module: {m.get('name')}" + (f" > {section}" if section else "")
             if it.get("type") == "SubHeader":
                 section = it.get("title", "")
             elif it.get("type") == "File":
-                where = f"module: {m.get('name')}" + (f" > {section}" if section else "")
                 yield where, it.get("title", ""), it.get("content_id")
+            elif it.get("type") == "Page" and it.get("page_url"):
+                pages.append((f"{where} > page: {it.get('title')}", it["page_url"]))
+    # Weekly pages often link slides that are in no module (UvA: hundreds of files across courses).
+    for where, url in pages:
+        try:
+            body = get(f"/api/v1/courses/{course_id}/pages/{url}").get("body") or ""
+        except httpx.HTTPStatusError as e:
+            if not is_hidden(e):
+                raise
+            continue
+        for text, fid in page_links(body):
+            yield where, text or f"file {fid}", fid
     for params in ({}, {"only_announcements": "true"}):
         try:
             topics = get(f"/api/v1/courses/{course_id}/discussion_topics", params)
-        except httpx.HTTPStatusError:
+        except httpx.HTTPStatusError as e:
+            if not is_hidden(e):
+                raise
             continue
         for t in topics:
             for a in t.get("attachments") or []:
@@ -190,9 +224,25 @@ def cached_course_files(course_id: int) -> list:
     hit = _file_cache.get(course_id)
     if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
         return hit[1]
-    files = list(course_files(course_id))
+    files = list(course_files(course_id))  # raises on temporary errors, so only complete lists get cached
     _file_cache[course_id] = (time.monotonic(), files)
     return files
+
+
+def short_error(e: Exception) -> str:
+    """One line for the user: httpx errors otherwise carry the URL and a help link."""
+    if isinstance(e, httpx.HTTPStatusError):
+        if "rate limit exceeded" in e.response.text.lower():
+            return "Canvas is limiting requests right now; try again in a minute"
+        return f"Canvas answered {e.response.status_code} {e.response.reason_phrase}"
+    return (str(e).splitlines() or [type(e).__name__])[0]
+
+
+def try_course_files(course_id: int) -> tuple[list, str | None]:
+    try:
+        return cached_course_files(course_id), None
+    except httpx.HTTPError as e:
+        return [], short_error(e)
 
 
 def file_id_from(file: int | str) -> int:
@@ -234,15 +284,75 @@ def save_path(folder: str, name: str, size: int | None) -> tuple[str, bool]:
     return path, False
 
 
+OMML = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+
+
+def _local(el) -> str:
+    return el.tag.rsplit("}", 1)[-1]
+
+
+def _child(el, name: str):
+    return next((c for c in el if _local(c) == name), None)
+
+
+def _val(props, name: str, default: str) -> str:
+    """An Office math property like <m:begChr m:val="["/>; the default applies when it is absent."""
+    c = _child(props, name) if props is not None else None
+    return default if c is None else next((v for k, v in c.attrib.items() if k.endswith("}val")), default)
+
+
+def office_text(el) -> str:
+    """Text of an Office XML element, writing equations (OMML) as plain math: (a)/(b), x^(2), sqrt(x)."""
+    tag, part = _local(el), lambda name: office_text(_child(el, name)) if _child(el, name) is not None else ""
+    if not el.tag.startswith(OMML):  # outside equations "f", "d", "e" mean other things (e.g. VML <v:f> shape formulas)
+        tag = {"f": "", "d": "", "sSup": "", "sSub": "", "sSubSup": "", "rad": "", "nary": ""}.get(tag, tag)
+    if tag == "object":  # w:object: an embedded OLE object, e.g. an old Equation Editor formula stored as a picture
+        return " [embedded object] "
+    if tag == "Fallback":  # mc:Fallback repeats an mc:Choice for old apps (often as a picture): skip it
+        return ""
+    if tag == "t":
+        return el.text or ""
+    if tag in ("tab", "br"):
+        return " "
+    if tag == "f":
+        return f"({part('num')})/({part('den')})"
+    if tag in ("sSup", "sSub", "sSubSup"):
+        return part("e") + (f"_({part('sub')})" if tag != "sSup" else "") + (f"^({part('sup')})" if tag != "sSub" else "")
+    if tag == "rad":
+        return f"sqrt({part('e')})" if not part("deg") else f"({part('e')})^(1/({part('deg')}))"
+    if tag == "d":  # brackets: Office stores the characters as properties, not as text
+        pr = _child(el, "dPr")
+        es = [office_text(c) for c in el if _local(c) == "e"]
+        return _val(pr, "begChr", "(") + _val(pr, "sepChr", "|").join(es) + _val(pr, "endChr", ")")
+    if tag == "nary":  # sum, product, integral
+        pr, sub, sup = _child(el, "naryPr"), part("sub"), part("sup")
+        return _val(pr, "chr", "∫") + (f"_({sub})" if sub else "") + (f"^({sup})" if sup else "") + " " + part("e")
+    return "".join(office_text(c) for c in el)
+
+
 def xml_paragraphs(xml: bytes) -> list[str]:
     """Text of each paragraph (<a:p> in slides, <w:p> in Word) in an Office XML part."""
-    paras = ("".join(t.text or "" for t in p.iter() if t.tag.endswith("}t")) for p in ET.fromstring(xml).iter() if p.tag.endswith("}p"))
-    return [s.strip() for s in paras if s.strip()]
+    out = []
+
+    def walk(el):
+        if _local(el) == "Fallback":
+            return
+        if _local(el) == "p":
+            out.append(office_text(el).strip())
+            return
+        for c in el:
+            walk(c)
+
+    walk(ET.fromstring(xml))
+    return [s for s in out if s]
 
 
 def read_office(name: str, data: bytes) -> str:
     """Text of a .pptx (per slide, in presentation order) or a .docx."""
     z = zipfile.ZipFile(io.BytesIO(data))
+    # zipfile never unpacks more than an entry's declared size, so capping the declared total stops zip bombs
+    if sum(i.file_size for i in z.infolist() if i.filename.endswith((".xml", ".rels"))) > MAX_XML_BYTES:
+        raise RuntimeError(f"{name} unpacks to over {MAX_XML_BYTES // 2**20} MB of text; use save_file instead")
     if "word/document.xml" in z.namelist():
         return f"# {name}\n\n" + "\n\n".join(xml_paragraphs(z.read("word/document.xml")))
     # Slide files keep their number when slides are moved, so the order comes from presentation.xml.
@@ -250,7 +360,8 @@ def read_office(name: str, data: bytes) -> str:
     rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
     ids = [s.get(rid) for s in ET.fromstring(z.read("ppt/presentation.xml")).iter() if s.tag.endswith("}sldId")]
     paths = [rels[i].lstrip("/") if rels[i].startswith("/") else "ppt/" + rels[i] for i in ids]
-    return f"# {name}\n\n" + "\n\n".join(f"--- slide {n} ---\n" + "\n".join(xml_paragraphs(z.read(p))) for n, p in enumerate(paths, 1))
+    text = {p: "\n".join(xml_paragraphs(z.read(p))) for p in set(paths)}  # a slide listed twice is read once
+    return f"# {name}\n\n" + "\n\n".join(f"--- slide {n} ---\n{text[p]}" for n, p in enumerate(paths, 1))
 
 
 def read_pdf(name: str, data: bytes, start_page: int, as_images: bool = False) -> list:
@@ -313,21 +424,29 @@ def find_files(query: str = "", course_id: int | None = None) -> list:
     Words match independently: "week 3" also finds "Lecture 3" in week 2, so check found_in and keep only the files the
     user meant before reading or saving them.
     Results are cached for 10 minutes. Names vary per course (e.g. "Week 2a.pptx" for a lecture), so try other words if needed.
+    Returns one entry per course with matches: {course, course_id, files: [{file_id, name, found_in}]}.
+    A course that could not be searched right now has "error" instead of "files"; ask again later.
     Pass a result's file_id to read_file to read it, or to save_file to save it to the user's Mac.
     """
     # each word must start a word in the text, and a number must end there: "3" matches "Week 3" and "3A", not "13" or "2026"
     words = [re.compile(r"\b" + re.escape(w) + (r"(?!\d)" if w[-1].isdigit() else "")) for w in query.lower().split()]
     courses = [c for c in list_courses() if course_id in (None, c["id"])]
-    found, seen = [], set()
+    out, seen = [], set()
     with ThreadPoolExecutor(8) as pool:
-        for c, files in zip(courses, pool.map(cached_course_files, [c["id"] for c in courses])):
+        for c, (files, err) in zip(courses, pool.map(try_course_files, [c["id"] for c in courses])):
+            if err:
+                out.append({"course": c["name"], "course_id": c["id"], "error": f"could not be searched: {err}"})
+                continue
+            hits = []
             for where, name, fid in files:
                 text = f"{name} {where}".lower().replace("_", " ")  # "Lecture_2_x.pdf" has no word breaks otherwise
                 if fid in seen or not all(w.search(text) for w in words):
                     continue
                 seen.add(fid)
-                found.append({"course": c["name"], "course_id": c["id"], "file_id": fid, "name": name, "found_in": where})
-    return found
+                hits.append({"file_id": fid, "name": name, "found_in": where})
+            if hits:
+                out.append({"course": c["name"], "course_id": c["id"], "files": hits})
+    return out
 
 
 @mcp.tool()
@@ -389,7 +508,7 @@ def save_file(file_id: int | str | list[int | str], folder: str = "") -> str:
         try:
             out.append(save_one(fid, folder))
         except Exception as e:  # one locked or broken file shouldn't stop the rest
-            out.append(f"Failed {fid}: {e}")
+            out.append(f"Failed {fid}: {short_error(e)}")
     return "\n".join(out)
 
 
@@ -473,6 +592,34 @@ if __name__ == "__main__":
         with zipfile.ZipFile(buf, "w") as z:
             z.writestr("word/document.xml", '<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Hi</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>there</w:t></w:r></w:p></w:body></w:document>')
         assert read_office("d.docx", buf.getvalue()) == "# d.docx\n\nHi\n\nthere"
+        # equations: fraction, power of a bracket, sum; the mc:Fallback copy must not appear twice
+        M = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="mc"'
+        r = lambda s: f"<m:r><m:t>{s}</m:t></m:r>"
+        eq = (f'<a:p {A} {M}><a:r><a:t>PI = </a:t></a:r><mc:AlternateContent><mc:Choice><m:oMath>'
+              f'<m:f><m:fPr/><m:num>{r("NPV")}</m:num><m:den>{r("Resources")}{r(" Consumed")}</m:den></m:f>{r(" and ")}'
+              f'<m:sSup><m:e><m:d><m:e>{r("1+r")}</m:e></m:d></m:e><m:sup>{r("t")}</m:sup></m:sSup>{r(", ")}'
+              f'<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val=""/></m:dPr><m:e>{r("a")}</m:e><m:e>{r("b")}</m:e></m:d>{r(", ")}'
+              f'<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub>{r("i=1")}</m:sub><m:sup>{r("n")}</m:sup><m:e>{r("x")}</m:e></m:nary>'
+              f'{r(", ")}<m:rad><m:radPr/><m:deg/><m:e>{r("v")}</m:e></m:rad>'
+              f'</m:oMath></mc:Choice><mc:Fallback><a:r><a:t>PICTURE</a:t></a:r></mc:Fallback></mc:AlternateContent></a:p>')
+        got = xml_paragraphs(f'<p:sld xmlns:p="p" {A}>{eq}</p:sld>'.encode())
+        assert got == ["PI = (NPV)/(Resources Consumed) and (1+r)^(t), [a|b, ∑_(i=1)^(n) x, sqrt(v)"], got
+        ole = ('<w:document xmlns:w="w" xmlns:v="v"><w:body><w:p><w:r><w:t>NWC = </w:t></w:r><w:r><w:object><v:shapetype>'
+               '<v:formulas><v:f eqn="if lineDrawn"/></v:formulas></v:shapetype></w:object></w:r></w:p></w:body></w:document>')
+        assert xml_paragraphs(ole.encode()) == ["NWC =  [embedded object]"], xml_paragraphs(ole.encode())
+
+        # files linked from a module page are found, with the link text as name
+        assert page_links('<p><a class="x" href="/courses/1/files/42?verifier=v&amp;wrap=1" title="t">Slides <b>&amp;</b> notes.pptx</a>'
+                          '<a href="https://example.org">web</a><img src="/courses/1/files/5/preview"></p>') == [("Slides & notes.pptx", 42)]
+
+        bomb = io.BytesIO()
+        with zipfile.ZipFile(bomb, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("word/document.xml", b"\0" * (MAX_XML_BYTES + 1))  # ~100 KB zipped
+        try:
+            read_office("bomb.docx", bomb.getvalue())
+            raise AssertionError("read a zip bomb")
+        except RuntimeError as e:
+            assert "unpacks to over" in str(e)
 
         # course_files tracks the section header; find_files matches it and lists each file once
         fake = {"/api/v1/courses/1/modules": [{"name": "Week 3", "items": [
@@ -481,15 +628,53 @@ if __name__ == "__main__":
         get = lambda path, params=None: fake.get(path, [])
         list_courses = lambda: [{"id": 1, "name": "C"}]
         assert list(course_files(1))[0] == ("module: Week 3 > Lecture 5: Cash", "sheets.pdf", 7)
+        ids = lambda q: [f["file_id"] for g in find_files(q) for f in g.get("files", [])]
         hits = find_files("week 3 lecture 5 sheets")
-        assert [h["file_id"] for h in hits] == [7], hits
-        assert [h["file_id"] for h in find_files("")] == [7, 8]
+        assert hits == [{"course": "C", "course_id": 1, "files": [{"file_id": 7, "name": "sheets.pdf", "found_in": "module: Week 3 > Lecture 5: Cash"}]}], hits
+        assert ids("") == [7, 8]
         fake["/api/v1/courses/1/modules"].append({"name": "Week 7", "items": [{"type": "File", "title": "Lecture_13 2025.pdf", "content_id": 9}]})
         _file_cache.clear()
-        assert [h["file_id"] for h in find_files("week 3 lect")] == [7, 8]
-        assert [h["file_id"] for h in find_files("3")] == [7, 8]  # not "13", not "2025"
-        assert [h["file_id"] for h in find_files("lecture 13")] == [9]
-        assert find_files("2") == [] and [h["file_id"] for h in find_files("2025")] == [9]  # "2" isn't "2025"
+        assert ids("week 3 lect") == [7, 8]
+        assert ids("3") == [7, 8]  # not "13", not "2025"
+        assert ids("lecture 13") == [9]
+        assert find_files("2") == [] and ids("2025") == [9]  # "2" isn't "2025"
+
+        # a 404 is a lasting "no files" and is cached; a 429/500 is reported per course and not cached
+        def http_error(code, body=""):
+            req = httpx.Request("GET", BASE + "/api/v1/x")
+            return httpx.HTTPStatusError("x", request=req, response=httpx.Response(code, request=req, text=body))
+        status = {2: 404, 3: 503, 4: (403, "403 Forbidden (Rate Limit Exceeded)")}
+        def get(path, params=None):
+            cid = int(path.split("/")[4])
+            if cid in status:
+                raise http_error(*status[cid]) if isinstance(status[cid], tuple) else http_error(status[cid])
+            return fake.get(path, [])
+        list_courses = lambda: [{"id": 1, "name": "C"}, {"id": 2, "name": "Hidden"}, {"id": 3, "name": "Down"}, {"id": 4, "name": "Busy"}]
+        _file_cache.clear()
+        got = find_files("week 7")
+        assert got == [{"course": "C", "course_id": 1, "files": [{"file_id": 9, "name": "Lecture_13 2025.pdf", "found_in": "module: Week 7"}]},
+                       {"course": "Down", "course_id": 3, "error": "could not be searched: Canvas answered 503 Service Unavailable"},
+                       {"course": "Busy", "course_id": 4, "error": "could not be searched: Canvas is limiting requests right now; try again in a minute"}], got
+        assert _file_cache[2][1] == [] and 3 not in _file_cache and 4 not in _file_cache  # throttling isn't "hidden"
+        del status[4]
+        del status[3]  # Canvas is back: course 3 is fetched again instead of served from cache
+        assert [g["course"] for g in find_files("")] == ["C"] and 3 in _file_cache
+        assert short_error(http_error(404)) == "Canvas answered 404 Not Found" and short_error(ValueError("a\nb")) == "a"
+
+        fake = {"/api/v1/courses/1/modules": [{"name": "Week 1", "items": [
+                    {"type": "File", "title": "a.pdf", "content_id": 1},
+                    {"type": "Page", "title": "Week 1 page", "page_url": "w1"}, {"type": "Page", "title": "Locked", "page_url": "lk"}]}],
+                "/api/v1/courses/1/pages/w1": {"body": '<a href="/courses/1/files/1">a again</a> <a href="/courses/1/files/2?wrap=1">clip.pptx</a>'}}
+        status = {}
+        def get(path, params=None):
+            if path.endswith("/pages/lk"):
+                raise http_error(403)
+            return fake.get(path, [])
+        list_courses = lambda: [{"id": 1, "name": "C"}]
+        _file_cache.clear()
+        assert find_files("") == [{"course": "C", "course_id": 1, "files": [
+            {"file_id": 1, "name": "a.pdf", "found_in": "module: Week 1"},
+            {"file_id": 2, "name": "clip.pptx", "found_in": "module: Week 1 > page: Week 1 page"}]}]
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
         print("selftest ok", pyexpat.EXPAT_VERSION)
