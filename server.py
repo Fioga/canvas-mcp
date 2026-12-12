@@ -42,6 +42,7 @@ IMAGE_LONG_SIDE = 1500  # px; keeps handwriting legible and stays under Claude's
 
 CACHE_SECONDS = 600  # the file index is refreshed in the background once it is older than 10 minutes
 INDEX_FILE = os.path.expanduser("~/.cache/canvas-mcp/index.json")  # survives restarts, so searches never wait on Canvas
+MAX_RESULTS = 150  # files per search; all 650+ at once (~120k chars) is more than Claude Code accepts from a tool
 MAX_INDEX_AGE = 12 * 3600  # an index older than this (e.g. overnight) is fetched again before answering
 RETRY_WAITS = (1, 3)  # seconds to wait before retrying a throttled request
 MAX_XML_BYTES = 100 * 1024 * 1024  # unpacked XML in one .pptx/.docx; real decks are a few MB
@@ -573,6 +574,7 @@ def find_files(query: str = "", course_id: int | None = None, refresh: bool = Fa
     With refresh=True also pass course_id whenever the course is known: ~2 s for one course, ~20 s for all.
     Returns one entry per course with matches: {course, course_id, files: [{file_id, name, found_in}]}.
     A course that could not be searched right now has "error" instead of "files"; ask again later.
+    Over 150 matches, it returns a note and "matching_files" counts per course instead: narrow the search.
     Pass a result's file_id to read_file to read it, or to save_file to save it to the user's Mac.
     """
     # each word must start a word in the text, and a number must end there: "3" matches "Week 3" and "3A", not "13" or "2026"
@@ -608,6 +610,11 @@ def find_files(query: str = "", course_id: int | None = None, refresh: bool = Fa
             entry = _index["files"][c["id"]]
             age = {"indexed_minutes_ago": int((time.time() - entry[0]) / 60)} if is_stale(entry) else {}
             out.append({"course": c["name"], "course_id": c["id"], **age, "files": hits})
+    total = sum(len(g.get("files", [])) for g in out)
+    if total > MAX_RESULTS:  # too many to list: counts per course, so the next search can narrow down
+        note = f"{total} files match, too many to list. Search again with more words and/or a course_id."
+        return [{"note": note}] + [{k: v for k, v in g.items() if k != "files"} | ({"matching_files": len(g["files"])} if "files" in g else {})
+                                   for g in out]
     return out
 
 
@@ -817,6 +824,11 @@ if __name__ == "__main__":
         hits = find_files("week 3 lecture 5 sheets")
         assert hits == [{"course": "C", "course_id": 1, "files": [{"file_id": 7, "name": "sheets.pdf", "found_in": "module: Week 3 > Lecture 5: Cash"}]}], hits
         assert ids("") == [7, 8]
+        MAX_RESULTS = 1
+        assert find_files("") == [{"note": "2 files match, too many to list. Search again with more words and/or a course_id."},
+                                  {"course": "C", "course_id": 1, "matching_files": 2}]
+        assert ids("other") == [8]  # one match still lists the file
+        MAX_RESULTS = 150
         fake["/api/v1/courses/1/modules"].append({"name": "Week 7", "items": [{"type": "File", "title": "Lecture_13 2025.pdf", "content_id": 9}]})
         reset_index()
         assert ids("week 3 lect") == [7, 8]
