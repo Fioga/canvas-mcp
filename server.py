@@ -855,6 +855,15 @@ if __name__ == "__main__":
             def __init__(self, *codes): self.r = [httpx.Response(c, request=req, text="Rate Limit Exceeded" if c == 403 else "[1]") for c in codes]
             def get(self, url, **kw): return self.r.pop(0)
         assert _fetch(Client(403, 429, 200), "u").json() == [1]  # throttled twice, then served
+        class Pages:  # a list in 3 numbered pages; pages 2 and 3 answer out of order
+            def get(self, url, **kw):
+                n = int((re.search(r"page=(\d+)", url) or [0, 1])[1])
+                time.sleep(0.05 if n == 2 else 0)
+                link = f'<{BASE}/api/v1/x?page=2>; rel="next", <{BASE}/api/v1/x?page=3>; rel="last"' if n == 1 else ""
+                return httpx.Response(200, request=req, json=[n * 10, n * 10 + 1], headers={"link": link})
+        real_client, canvas_client = canvas_client, lambda: Pages()
+        assert get("/api/v1/x") == [10, 11, 20, 21, 30, 31]  # all pages, in order
+        canvas_client = real_client
         try:
             _fetch(Client(403, 403, 403), "u")
             raise AssertionError("gave up silently")
