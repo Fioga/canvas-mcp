@@ -145,6 +145,9 @@ def setup() -> int:
     except httpx.HTTPStatusError as e:
         print(f"Canvas at {BASE} rejected that token ({e.response.status_code}). Make a new one and try again. Nothing saved.")
         return 1
+    except httpx.HTTPError as e:
+        print(f"Couldn't reach Canvas at {BASE} ({type(e).__name__}). Check the internet connection and the address. Nothing saved.")
+        return 1
     # security -i reads the command from stdin, so the token never shows up in a process list
     subprocess.run(["/usr/bin/security", "-i"], capture_output=True, text=True,
                    input=f'add-generic-password -U -s {KEYCHAIN_SERVICE} -a canvas -w "{token}"\n')

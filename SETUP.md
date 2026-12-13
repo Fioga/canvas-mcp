@@ -15,21 +15,22 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Then use the full path it prints, normally `~/.local/bin/uv`. Call that path `UV` below.
 
 ## 3. The code
+Run `git --version`. If macOS offers to install the developer tools instead, tell them to click Install, wait for it to finish, then continue.
 It belongs in `~/.claude/mcp-servers/canvas`. If you are reading this file from there, it is already in place. Otherwise:
 ```bash
 git clone https://github.com/Fioga/canvas-mcp ~/.claude/mcp-servers/canvas
 ```
 If it is already there, update it with `git -C ~/.claude/mcp-servers/canvas pull` instead.
-If git asks for a login or says the repository was not found, the repository is private: they need to accept the GitHub invite from its owner and sign in (`gh auth login`), then try again.
+If git asks for a login or says the repository was not found, the repository is private: they need a GitHub account, to accept the invite from its owner, and to sign in. If `gh` is missing, `brew install gh` installs it (or download it from https://cli.github.com). Then they run `gh auth login` and follow its steps, and you try again.
 
 ## 4. Check that it runs
 ```bash
 UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py --selftest
 ```
-It must end with `selftest ok`. The first run downloads its libraries, which takes a minute.
+Give it a 5-minute timeout: the first run downloads its libraries. It must end with `selftest ok`.
 
 ## 5. Their Canvas token
-Tell them first: "A small window will ask for your Canvas token. In Canvas, go to Account > Settings > New access token, give it a name like Claude, copy the token and paste it into the window." Then run:
+First ask them to make the token, and wait until they say it is copied: "In Canvas, go to Account > Settings > New access token, name it Claude, and copy the token. Don't paste it here. Tell me when it's copied." Then say a small window will open for it, and run this with a 6-minute timeout:
 ```bash
 UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py --setup
 ```
@@ -37,6 +38,7 @@ It waits up to 5 minutes for them. It prints one line saying what happened; it n
 Their university is not the University of Amsterdam? Put `CANVAS_BASE_URL=https://their-canvas-address` in front of this command and add `-e CANVAS_BASE_URL=https://their-canvas-address` to the command in step 6.
 
 ## 6. Add the connector to Claude
+If `claude mcp get canvas` already finds it, leave it as it is and go to step 7.
 Use absolute paths (replace `~` with their home folder):
 ```bash
 claude mcp add -s user canvas -- UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py
