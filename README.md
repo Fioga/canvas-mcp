@@ -4,27 +4,19 @@ A read-only MCP server that lets Claude search, read and download files from Can
 
 **Tools:** `list_courses`, `upcoming`, `find_files`, `read_file` (PDF, PowerPoint, Word, text, with equations), `save_file` (to `~/Downloads/Canvas`), `canvas_get` (any GET endpoint).
 
-## Setup on a new Mac
+## Setup (Mac only)
 
-1. Install [uv](https://docs.astral.sh/uv/): `curl -LsSf https://astral.sh/uv/install.sh | sh`
-2. Clone this repo to `~/.claude/mcp-servers/canvas`.
-3. Make a Canvas access token (Canvas → Account → Settings → New access token) and store it in the Keychain. The command prompts for it, so it never lands in your shell history:
-   ```bash
-   security add-generic-password -U -s canvas-mcp -a canvas -w
-   ```
-4. Add the server to `~/.claude.json` under `mcpServers` (use your own home path):
-   ```json
-   "canvas": {
-     "type": "stdio",
-     "command": "/Users/YOU/.local/bin/uv",
-     "args": ["run", "--quiet", "--locked", "--script", "/Users/YOU/.claude/mcp-servers/canvas/server.py"]
-   }
-   ```
-   For another university's Canvas, add `"env": {"CANVAS_BASE_URL": "https://canvas.example.edu"}`.
-5. Restart Claude (or reconnect the connector).
+Open Claude (Code tab) and send it this message:
+
+> Clone https://github.com/Fioga/canvas-mcp to ~/.claude/mcp-servers/canvas and follow its SETUP.md to set up the Canvas connector for me.
+
+Claude does the rest. Your only step: when a small window asks for your Canvas token, make one in Canvas (Account > Settings > New access token) and paste it there. Never paste it into the chat. Then reopen Claude.
+
+To do it by hand instead, follow [SETUP.md](SETUP.md) yourself.
 
 ## Notes
 
-- The token is only ever sent to `CANVAS_BASE_URL`; file downloads follow Canvas's redirect without it.
+- The token lives in your macOS Keychain and is only ever sent to `CANVAS_BASE_URL`; file downloads follow Canvas's redirect without it.
+- Another university's Canvas: set `CANVAS_BASE_URL` (see SETUP.md, step 5).
 - Search uses a file index at `~/.cache/canvas-mcp/index.json`, shared by all sessions. It refreshes in the background after 10 minutes; ask for `refresh=True` if something was just uploaded.
 - Self-check (no Canvas access needed): `uv run --script server.py --selftest`

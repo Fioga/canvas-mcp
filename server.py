@@ -30,7 +30,7 @@ from mcp.types import Icon
 
 BASE = os.environ.get("CANVAS_BASE_URL", "https://canvas.uva.nl").rstrip("/")
 MAX_PAGES = 10
-KEYCHAIN_SERVICE = "canvas-mcp"
+KEYCHAIN_SERVICE = os.environ.get("CANVAS_KEYCHAIN_SERVICE", "canvas-mcp")
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_SAVE_BYTES = 500 * 1024 * 1024  # saved files never enter Claude's context, so they may be far bigger
 SAVE_DIR = os.path.expanduser("~/Downloads/Canvas")
@@ -100,8 +100,59 @@ def keychain_token() -> str:
         capture_output=True, text=True,
     )
     if r.returncode != 0 or not r.stdout.strip():
-        raise RuntimeError(f'No Canvas token in Keychain. Add one with: security add-generic-password -U -s {KEYCHAIN_SERVICE} -a canvas -w')
+        raise RuntimeError(f"No Canvas token yet. Run: uv run --script {os.path.abspath(__file__)} --setup")
     return r.stdout.strip()
+
+
+TOKEN_DIALOG = (
+    'text returned of (display dialog "Paste your Canvas access token." & return & return & '
+    '"Make one in Canvas: Account > Settings > New access token." default answer "" with hidden answer '
+    'with title "Canvas connector" buttons {"Cancel", "Save"} default button "Save" giving up after %d)')
+
+
+def ask_token(wait: int = 300) -> str:
+    """The token, typed into a hidden-input macOS dialog ("" if cancelled or ignored). It never reaches the chat."""
+    r = subprocess.run(["/usr/bin/osascript", "-e", TOKEN_DIALOG % wait], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def token_owner(token: str) -> str:
+    """Name of the Canvas user the token belongs to; raises httpx.HTTPStatusError if Canvas rejects it."""
+    r = httpx.get(BASE + "/api/v1/users/self", headers={"Authorization": f"Bearer {token}"}, timeout=30)
+    r.raise_for_status()
+    return r.json().get("name", "?")
+
+
+def setup() -> int:
+    """First run: ask for a Canvas token in a dialog, check it with Canvas, keep it in the Keychain. Never prints it."""
+    if sys.platform != "darwin":
+        print("This connector keeps its token in the macOS Keychain, so it only runs on a Mac.")
+        return 1
+    try:
+        print(f"Already set up: the saved token works for {token_owner(keychain_token())} on {BASE}. Nothing changed.")
+        return 0
+    except (RuntimeError, httpx.HTTPError):
+        keychain_token.cache_clear()  # none saved, or it stopped working: ask for a new one
+    token = ask_token()
+    if not token:
+        print("Cancelled: no token saved. Run --setup again when you have one.")
+        return 1
+    if not re.fullmatch(r"[A-Za-z0-9~]{20,200}", token):
+        print("That doesn't look like a Canvas access token (letters, digits and ~ only). Nothing saved.")
+        return 1
+    try:
+        name = token_owner(token)
+    except httpx.HTTPStatusError as e:
+        print(f"Canvas at {BASE} rejected that token ({e.response.status_code}). Make a new one and try again. Nothing saved.")
+        return 1
+    # security -i reads the command from stdin, so the token never shows up in a process list
+    subprocess.run(["/usr/bin/security", "-i"], capture_output=True, text=True,
+                   input=f'add-generic-password -U -s {KEYCHAIN_SERVICE} -a canvas -w "{token}"\n')
+    if keychain_token() != token:
+        print("Couldn't save the token in the Keychain.")
+        return 1
+    print(f"Saved. Signed in to {BASE} as {name}, with {len(list_courses())} active courses.")
+    return 0
 
 
 def _fetch(client, url: str, **kw) -> httpx.Response:
@@ -727,6 +778,8 @@ def save_one(file_id: int | str, folder: str) -> str:
 
 
 if __name__ == "__main__":
+    if "--setup" in sys.argv:
+        sys.exit(setup())
     if "--selftest" in sys.argv:
         assert check_path("/api/v1/courses") == "/api/v1/courses"
         for bad in ("https://evil.example/api/v1/x", "/api/v1/../../x", "/login", "//evil.example/api/v1/"):
