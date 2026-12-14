@@ -20,3 +20,4 @@ To do it by hand instead, follow [SETUP.md](SETUP.md) yourself.
 - Another university: setup asks for your Canvas address and stores it as `CANVAS_BASE_URL`.
 - Search uses a file index at `~/.cache/canvas-mcp/index.json`, shared by all sessions. It refreshes in the background after 10 minutes; ask for `refresh=True` if something was just uploaded.
 - Self-check (no Canvas access needed): `uv run --script server.py --selftest`
+- Updates itself: each time Claude starts the connector it pulls the latest `main` from GitHub, which runs from the next session on. A copy someone edited is left alone. Whatever is pushed to `main` runs on everyone's Mac, so keep the self-check passing and never force-push `main`, or copies stop updating.

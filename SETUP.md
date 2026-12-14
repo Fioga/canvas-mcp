@@ -59,4 +59,4 @@ If `claude` is not found, add this entry under `"mcpServers"` in `~/.claude.json
 ```
 
 ## 7. Finish
-Tell them it's done, and that it works in any new Claude session: open one and ask something like "what's due this week on Canvas?" or "find the week 1 lecture slides". The connector shows up as "canvas". (This session can't see it yet.)
+Tell them it's done, and that it works in any new Claude session: open one and ask something like "what's due this week on Canvas?" or "find the week 1 lecture slides". The connector shows up as "canvas". (This session can't see it yet.) Also tell them it keeps itself up to date: new versions arrive on their own from the next session on.

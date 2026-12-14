@@ -823,6 +823,19 @@ def save_one(file_id: int | str, folder: str) -> str:
     return f"Saved {name} ({len(data) / 2**20:.1f} MB) to {path}"
 
 
+def update_in_background(here=os.path.dirname(os.path.abspath(__file__))):
+    """Fetch the latest version from GitHub; it takes effect the next time Claude starts the connector."""
+    if not os.path.isdir(os.path.join(here, ".git")):
+        return None
+    # --ff-only: never merges, so an edited copy or a rewritten history is left as it is.
+    # Own session and no shared stdin/stdout: the pull can't touch the MCP stream and outlives a quick exit.
+    return subprocess.Popen(
+        ["/usr/bin/git", "-C", here, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20",
+         "pull", "--ff-only", "--quiet"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, start_new_session=True)
+
+
 if __name__ == "__main__":
     if "--setup" in sys.argv:
         sys.exit(setup())
@@ -1140,6 +1153,26 @@ if __name__ == "__main__":
         assert calls.count("/api/v1/courses/1/modules") == 1, calls
         assert ids("kept") == [80]
 
+        import tempfile  # auto-update: takes a new commit, skips an edited copy, survives a missing GitHub
+        with tempfile.TemporaryDirectory() as t:
+            git = lambda *a, cwd=t: subprocess.run(["/usr/bin/git", "-c", "user.name=t", "-c", "user.email=t@t",
+                                                    *a], cwd=cwd, capture_output=True, check=True)
+            git("init", "-q", "-b", "main", "origin")
+            git("commit", "-q", "--allow-empty", "-m", "one", cwd=f"{t}/origin")
+            git("clone", "-q", "origin", "friend")
+            open(f"{t}/origin/server.py", "w").write("v2")
+            git("add", ".", cwd=f"{t}/origin"); git("commit", "-q", "-m", "two", cwd=f"{t}/origin")
+            assert update_in_background(f"{t}/friend").wait(30) == 0
+            assert open(f"{t}/friend/server.py").read() == "v2"
+            open(f"{t}/friend/server.py", "w").write("my edit")
+            open(f"{t}/origin/server.py", "w").write("v3")
+            git("commit", "-q", "-am", "three", cwd=f"{t}/origin")
+            assert update_in_background(f"{t}/friend").wait(30) != 0
+            assert open(f"{t}/friend/server.py").read() == "my edit"
+            git("remote", "set-url", "origin", f"{t}/gone", cwd=f"{t}/friend")
+            assert update_in_background(f"{t}/friend").wait(30) != 0
+            assert update_in_background(f"{t}/origin/nothing") is None
+
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
         print("selftest ok", pyexpat.EXPAT_VERSION)
@@ -1147,4 +1180,5 @@ if __name__ == "__main__":
         load_index()
         if is_stale(_index["courses"]):
             refresh_in_background()  # warm up while Claude is still starting, so the first search is instant
+        update_in_background()
         mcp.run()
