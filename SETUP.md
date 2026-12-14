@@ -1,8 +1,16 @@
 # Setting up the Canvas connector (instructions for Claude)
 
-You are setting this up for the person you are talking to, on their own Mac, with their own Canvas account. Do each step, check it, and tell them in plain words what happened. Keep it short: they asked for this to be easy.
+You are setting this up for the person you are talking to, on their own Mac, with their own Canvas account.
 
-**Never accept a Canvas token in the chat.** The token goes only into the dialog in step 5. If they paste one into the chat anyway, tell them to delete it in Canvas (Account > Settings > that token > delete) and make a new one, because the chat keeps a copy.
+**Do everything yourself.** Run every command here yourself; never ask them to type a command. Before starting, tell them in two lines what will happen and that their only job is a few clicks and one paste. Keep updates short.
+
+**The only things they do:**
+- approve your commands when Claude asks for permission;
+- the Canvas token: a few clicks on a page that opens for them, and one paste into a small window (step 5);
+- only if needed: click Install when macOS offers developer tools, or sign in to GitHub (step 3);
+- at the end, open a new Claude session.
+
+**Never accept a Canvas token in the chat.** The token goes only into the window in step 5. If they paste one into the chat anyway, tell them to delete that token in Canvas (Account > Settings, the trash icon next to it) and make a new one in step 5, because the chat keeps a copy.
 
 ## 1. Check the Mac
 Run `uname -s`. If it is not `Darwin`, stop: this connector only runs on macOS (it keeps the token in the macOS Keychain). Tell them so.
@@ -30,11 +38,11 @@ UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py --selfte
 Give it a 5-minute timeout: the first run downloads its libraries. It must end with `selftest ok`.
 
 ## 5. Their Canvas token
-First ask them to make the token, and wait until they say it is copied: "In Canvas, go to Account > Settings > New access token, name it Claude, and copy the token. Don't paste it here. Tell me when it's copied." Then say a small window will open for it, and run this with a 6-minute timeout:
+Tell them: "Your Canvas settings will open in the browser, with a small window on top. Follow the 3 steps in the window: click + New Access Token, name it Claude, click Generate Token, then copy the token and paste it into the window." Then run this with a 6-minute timeout:
 ```bash
 UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py --setup
 ```
-It waits up to 5 minutes for them. It prints one line saying what happened; it never prints the token. Pass that line on. If it says cancelled or rejected, help them and run it again.
+The window waits up to 5 minutes. The command prints one line saying what happened and never prints the token. Pass that line on. If it says cancelled or rejected, help them and run it again. If they're asked to sign in to Canvas first, that's fine: they sign in, then carry on in the window.
 Their university is not the University of Amsterdam? Put `CANVAS_BASE_URL=https://their-canvas-address` in front of this command and add `-e CANVAS_BASE_URL=https://their-canvas-address` to the command in step 6.
 
 ## 6. Add the connector to Claude
@@ -49,4 +57,4 @@ If `claude` is not found, add this entry under `"mcpServers"` in `~/.claude.json
 ```
 
 ## 7. Finish
-Tell them to quit and reopen Claude (or start a new session), then to ask something like "what's due this week on Canvas?" or "find the week 1 lecture slides". The connector shows up as "canvas".
+Tell them it's done, and that it works in any new Claude session: open one and ask something like "what's due this week on Canvas?" or "find the week 1 lecture slides". The connector shows up as "canvas". (This session can't see it yet.)

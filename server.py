@@ -105,14 +105,18 @@ def keychain_token() -> str:
 
 
 TOKEN_DIALOG = (
-    'text returned of (display dialog "Paste your Canvas access token." & return & return & '
-    '"Make one in Canvas: Account > Settings > New access token." default answer "" with hidden answer '
+    'text returned of (display dialog "Your Canvas settings just opened in the browser." & return & return & '
+    '"1. Click + New Access Token" & return & "2. Name it Claude and click Generate Token" & return & '
+    '"3. Copy the token and paste it below" default answer "" with hidden answer '
     'with title "Canvas connector" buttons {"Cancel", "Save"} default button "Save" giving up after %d)')
 
 
 def ask_token(wait: int = 300) -> str:
-    """The token, typed into a hidden-input macOS dialog ("" if cancelled or ignored). It never reaches the chat."""
-    r = subprocess.run(["/usr/bin/osascript", "-e", TOKEN_DIALOG % wait], capture_output=True, text=True)
+    """Open the Canvas page that makes tokens, then take the token in a hidden-input macOS dialog
+    ("" if cancelled or ignored). It never reaches the chat."""
+    subprocess.run(["/usr/bin/open", BASE + "/profile/settings"], capture_output=True)
+    # "activate" brings the dialog in front of the browser that just opened
+    r = subprocess.run(["/usr/bin/osascript", "-e", "activate", "-e", TOKEN_DIALOG % wait], capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
@@ -135,7 +139,7 @@ def setup() -> int:
         keychain_token.cache_clear()  # none saved, or it stopped working: ask for a new one
     token = ask_token()
     if not token:
-        print("Cancelled: no token saved. Run --setup again when you have one.")
+        print("Cancelled: no token saved. Run --setup again to retry.")
         return 1
     if not re.fullmatch(r"[A-Za-z0-9~]{20,200}", token):
         print("That doesn't look like a Canvas access token (letters, digits and ~ only). Nothing saved.")

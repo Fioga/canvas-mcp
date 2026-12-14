@@ -10,7 +10,7 @@ Open Claude (Code tab) and send it this message:
 
 > Clone https://github.com/Fioga/canvas-mcp to ~/.claude/mcp-servers/canvas and follow its SETUP.md to set up the Canvas connector for me.
 
-Claude does the rest. Your only step: when a small window asks for your Canvas token, make one in Canvas (Account > Settings > New access token) and paste it there. Never paste it into the chat. Then reopen Claude.
+Claude does the rest. You only approve its commands, then make a Canvas token on the page it opens (a few clicks) and paste it into the small window. Never paste the token into the chat.
 
 To do it by hand instead, follow [SETUP.md](SETUP.md) yourself.
 
