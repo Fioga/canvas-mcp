@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -551,18 +552,21 @@ def cached_download(f: dict) -> bytes:
         pass
     data = download(f["url"])
     if stamp and len(data) <= FILE_CACHE_BYTES // 6:
-        os.makedirs(FILE_CACHE, mode=0o700, exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "wb", opener=lambda p, fl: os.open(p, fl, 0o600)) as h:
-            h.write(data)
-        os.replace(tmp, path)  # whole files only, even with two sessions reading at once
-        files = sorted((os.path.join(FILE_CACHE, n) for n in os.listdir(FILE_CACHE)), key=os.path.getmtime)
-        total = sum(map(os.path.getsize, files))
-        for old in files[:-1]:
-            if total <= FILE_CACHE_BYTES:
-                break
-            total -= os.path.getsize(old)
-            os.remove(old)
+        try:  # the cache is only a shortcut: a full disk or another session pruning must never fail the read
+            os.makedirs(FILE_CACHE, mode=0o700, exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "wb", opener=lambda p, fl: os.open(p, fl, 0o600)) as h:
+                h.write(data)
+            os.replace(tmp, path)  # whole files only, even with two sessions reading at once
+            files = sorted((os.path.join(FILE_CACHE, n) for n in os.listdir(FILE_CACHE)), key=os.path.getmtime)
+            total = sum(map(os.path.getsize, files))
+            for old in files[:-1]:
+                if total <= FILE_CACHE_BYTES:
+                    break
+                total -= os.path.getsize(old)
+                os.remove(old)
+        except OSError:
+            pass
     return data
 
 
@@ -1259,6 +1263,9 @@ if __name__ == "__main__":
             assert oct(os.stat(FILE_CACHE).st_mode)[-3:] == "700"
             assert cached_download({**f, "modified_at": "2026-12-02T10:00:00Z", "url": "abd"}) == b"abd"
             assert fetched == ["abc", "abd"]
+            os.chmod(FILE_CACHE, 0o500)  # unwritable cache: the read still succeeds
+            assert cached_download({**f, "id": 99, "url": "zzz"}) == b"zzz"
+            os.chmod(FILE_CACHE, 0o700)
             FILE_CACHE_BYTES = 6 * 6  # room for 12 bytes per file: the oldest go first
             for n in range(10):
                 cached_download({**f, "id": 100 + n, "url": "x" * 6})
@@ -1274,4 +1281,7 @@ if __name__ == "__main__":
         if is_stale(_index["courses"]):
             refresh_in_background()  # warm up while Claude is still starting, so the first search is instant
         update_in_background()
+        # Claude stops connectors with SIGINT; Python would then wait forever on the thread reading stdin, until
+        # Claude follows up with SIGTERM. Exit at once instead: every file this server writes is replaced atomically.
+        signal.signal(signal.SIGINT, lambda *_: os._exit(0))
         mcp.run()
