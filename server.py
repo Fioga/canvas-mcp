@@ -11,8 +11,10 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -52,7 +54,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines print eve
 def icons() -> list[Icon]:
     """The connector's icon (icon.png / icon.svg next to this file), sent as data URIs with the server info."""
     here, out = os.path.dirname(os.path.abspath(__file__)), []
-    for file, mime, size in (("icon.png", "image/png", "256x256"), ("icon.svg", "image/svg+xml", "any")):
+    for file, mime, size in (("icon.png", "image/png", "128x128"), ("icon.svg", "image/svg+xml", "any")):
         try:
             with open(os.path.join(here, file), "rb") as f:
                 out.append(Icon(src=f"data:{mime};base64,{base64.b64encode(f.read()).decode()}", mimeType=mime, sizes=[size]))
@@ -532,6 +534,38 @@ def file_info(file_id: int | str, limit: int) -> tuple[dict, str]:
     return f, name
 
 
+FILE_CACHE = os.path.expanduser("~/.cache/canvas-mcp/files")
+FILE_CACHE_BYTES = 300 * 2**20
+
+
+def cached_download(f: dict) -> bytes:
+    """download(), reusing a copy from an earlier read while Canvas reports the same size and modification time."""
+    stamp = re.sub(r"\W", "", str(f.get("modified_at") or f.get("updated_at") or ""))
+    path = os.path.join(FILE_CACHE, f"{f.get('id')}-{f.get('size')}-{stamp}")
+    try:
+        with open(path, "rb") as h:
+            data = h.read()
+        os.utime(path)  # recently read files are the last to be pruned
+        return data
+    except OSError:
+        pass
+    data = download(f["url"])
+    if stamp and len(data) <= FILE_CACHE_BYTES // 6:
+        os.makedirs(FILE_CACHE, mode=0o700, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb", opener=lambda p, fl: os.open(p, fl, 0o600)) as h:
+            h.write(data)
+        os.replace(tmp, path)  # whole files only, even with two sessions reading at once
+        files = sorted((os.path.join(FILE_CACHE, n) for n in os.listdir(FILE_CACHE)), key=os.path.getmtime)
+        total = sum(map(os.path.getsize, files))
+        for old in files[:-1]:
+            if total <= FILE_CACHE_BYTES:
+                break
+            total -= os.path.getsize(old)
+            os.remove(old)
+    return data
+
+
 def safe_name(s: str) -> str:
     """One path component: no separators or leading dots, so a Canvas name can't escape SAVE_DIR."""
     return re.sub(r"[/\\:\x00-\x1f]", "_", str(s)).strip().lstrip(".").strip() or "file"
@@ -779,7 +813,7 @@ def read_file(file_id: int | str, start_page: int = 1, as_images: bool = False):
     extraction loses fractions, exponents and layout (e.g. f(x) = (2x+3)/(3-6x) comes out as "𝑓𝑓(𝑥𝑥) = 2𝑥𝑥 + 3 3 − 6𝑥𝑥").
     """
     f, name = file_info(file_id, MAX_FILE_BYTES)
-    data = download(f["url"])
+    data = cached_download(f)
     ctype = f.get("content-type", "")
     if ctype == "application/pdf" or data[:5] == b"%PDF-":
         return read_pdf(name, data, start_page, as_images)
@@ -823,20 +857,55 @@ def save_one(file_id: int | str, folder: str) -> str:
     return f"Saved {name} ({len(data) / 2**20:.1f} MB) to {path}"
 
 
-def update_in_background(here=os.path.dirname(os.path.abspath(__file__))):
-    """Fetch the latest version from GitHub; it takes effect the next time Claude starts the connector."""
+def selftest_passes(folder: str) -> bool:
+    uv = os.environ.get("UV") or shutil.which("uv") or os.path.expanduser("~/.local/bin/uv")
+    try:
+        r = subprocess.run([uv, "run", "--quiet", "--locked", "--script", os.path.join(folder, "server.py"), "--selftest"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and "selftest ok" in r.stdout
+
+
+def update_from_github(here: str, check=selftest_passes) -> str:
+    """Fast-forward to GitHub's main, but only to a version that passes its own self-check: a broken push
+    would otherwise stop the connector from starting, and so from ever pulling the fix."""
     if not os.path.isdir(os.path.join(here, ".git")):
-        return None
-    # --ff-only: never merges, so an edited copy or a rewritten history is left as it is.
-    # Own session and no shared stdin/stdout: the pull can't touch the MCP stream and outlives a quick exit.
-    return subprocess.Popen(
-        ["/usr/bin/git", "-C", here, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20",
-         "pull", "--ff-only", "--quiet"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, start_new_session=True)
+        return "not a git clone"
+    def git(*args, **kw):
+        return subprocess.run(["/usr/bin/git", "-C", here, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20",
+                               *args], capture_output=True, stdin=subprocess.DEVNULL, timeout=300,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, **kw)
+    if git("fetch", "--quiet", "origin", "main").returncode:
+        return "GitHub not reachable"
+    if git("rev-parse", "HEAD").stdout == git("rev-parse", "FETCH_HEAD").stdout:
+        return "up to date"
+    if git("merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD").returncode:
+        return "not updated: this copy has its own commits, or GitHub's history was rewritten"
+    with tempfile.TemporaryDirectory() as t:
+        tar = git("archive", "FETCH_HEAD").stdout
+        subprocess.run(["/usr/bin/tar", "-x", "-C", t], input=tar, capture_output=True, check=True)
+        if not check(t):
+            return "not updated: the new version failed its self-check"
+    if git("merge", "--ff-only", "--quiet", "FETCH_HEAD").returncode:
+        return "not updated: files in this copy were edited"  # --ff-only never merges, so edits are kept
+    return "updated"
+
+
+def update_in_background() -> None:
+    """Check GitHub in a separate process: it can't touch the MCP stream, and it finishes even if Claude
+    closes the connector first. The new version runs from the next start."""
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "--update"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 if __name__ == "__main__":
+    if "--update" in sys.argv:
+        result = update_from_github(os.path.dirname(os.path.abspath(__file__)))
+        os.makedirs(os.path.dirname(INDEX_FILE), exist_ok=True)
+        with open(os.path.join(os.path.dirname(INDEX_FILE), "last-update.txt"), "w") as out:
+            out.write(f"{time.strftime('%Y-%m-%d %H:%M')} {result}\n")  # for "why didn't it update?"
+        sys.exit()
     if "--setup" in sys.argv:
         sys.exit(setup())
     if "--selftest" in sys.argv:
@@ -1153,25 +1222,49 @@ if __name__ == "__main__":
         assert calls.count("/api/v1/courses/1/modules") == 1, calls
         assert ids("kept") == [80]
 
-        import tempfile  # auto-update: takes a new commit, skips an edited copy, survives a missing GitHub
+        # auto-update: takes a good new version, refuses a failing one, keeps edits, survives a missing GitHub
+        clean_git = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}  # no signing or hooks
         with tempfile.TemporaryDirectory() as t:
-            git = lambda *a, cwd=t: subprocess.run(["/usr/bin/git", "-c", "user.name=t", "-c", "user.email=t@t",
-                                                    *a], cwd=cwd, capture_output=True, check=True)
+            git = lambda *a, cwd=t: subprocess.run(["/usr/bin/git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                                   cwd=cwd, capture_output=True, check=True, env=clean_git)
             git("init", "-q", "-b", "main", "origin")
             git("commit", "-q", "--allow-empty", "-m", "one", cwd=f"{t}/origin")
             git("clone", "-q", "origin", "friend")
-            open(f"{t}/origin/server.py", "w").write("v2")
-            git("add", ".", cwd=f"{t}/origin"); git("commit", "-q", "-m", "two", cwd=f"{t}/origin")
-            assert update_in_background(f"{t}/friend").wait(30) == 0
-            assert open(f"{t}/friend/server.py").read() == "v2"
+            def push(text):
+                open(f"{t}/origin/server.py", "w").write(text)
+                git("add", ".", cwd=f"{t}/origin"); git("commit", "-q", "-m", text, cwd=f"{t}/origin")
+            friend = lambda: open(f"{t}/friend/server.py").read()
+            seen = []
+            good = lambda d: seen.append(open(f"{d}/server.py").read()) or True
+            assert update_from_github(f"{t}/friend", good) == "up to date"
+            push("v2")
+            assert update_from_github(f"{t}/friend", good) == "updated" and friend() == "v2" and seen == ["v2"]
+            push("broken")
+            assert "self-check" in update_from_github(f"{t}/friend", lambda d: False) and friend() == "v2"
             open(f"{t}/friend/server.py", "w").write("my edit")
-            open(f"{t}/origin/server.py", "w").write("v3")
-            git("commit", "-q", "-am", "three", cwd=f"{t}/origin")
-            assert update_in_background(f"{t}/friend").wait(30) != 0
-            assert open(f"{t}/friend/server.py").read() == "my edit"
+            assert "edited" in update_from_github(f"{t}/friend", good) and friend() == "my edit"
+            git("checkout", "-q", "server.py", cwd=f"{t}/friend")
             git("remote", "set-url", "origin", f"{t}/gone", cwd=f"{t}/friend")
-            assert update_in_background(f"{t}/friend").wait(30) != 0
-            assert update_in_background(f"{t}/origin/nothing") is None
+            assert update_from_github(f"{t}/friend", good) == "GitHub not reachable" and friend() == "v2"
+            assert update_from_github(f"{t}/origin/nothing") == "not a git clone"
+
+        # read_file cache: a second read skips the download, a changed file is fetched again
+        fetched = []
+        real_download, real_cache = download, FILE_CACHE
+        with tempfile.TemporaryDirectory() as t:
+            FILE_CACHE = os.path.join(t, "files")
+            download = lambda url, limit=0: fetched.append(url) or url.encode()
+            f = {"id": 5, "size": 3, "modified_at": "2026-12-01T10:00:00Z", "url": "abc"}
+            assert cached_download(f) == b"abc" and cached_download(f) == b"abc" and fetched == ["abc"]
+            assert oct(os.stat(FILE_CACHE).st_mode)[-3:] == "700"
+            assert cached_download({**f, "modified_at": "2026-12-02T10:00:00Z", "url": "abd"}) == b"abd"
+            assert fetched == ["abc", "abd"]
+            FILE_CACHE_BYTES = 6 * 6  # room for 12 bytes per file: the oldest go first
+            for n in range(10):
+                cached_download({**f, "id": 100 + n, "url": "x" * 6})
+            assert sum(os.path.getsize(os.path.join(FILE_CACHE, n)) for n in os.listdir(FILE_CACHE)) <= 36
+            FILE_CACHE_BYTES = 300 * 2**20
+        download, FILE_CACHE = real_download, real_cache
 
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
