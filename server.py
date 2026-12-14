@@ -103,7 +103,7 @@ LIST_POOL = ThreadPoolExecutor(8)  # pages 2..N of one list; its tasks never wai
 def keychain_token() -> str:
     """The token saved for this school: setup files it under the school's address, so a config that lost its
     CANVAS_BASE_URL can't send a Toronto token to the default school. Tokens saved before that ("canvas") still work."""
-    for account in (urlparse(BASE).netloc, "canvas"):
+    for account in (urlparse(BASE).netloc, "canvas") if BASE == DEFAULT_BASE else (urlparse(BASE).netloc,):
         r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
                            capture_output=True, text=True)
         if r.returncode == 0 and r.stdout.strip():
@@ -206,12 +206,18 @@ def setup() -> int:
 
 def check_token(r: httpx.Response) -> None:
     """Canvas answers a token it no longer accepts (expired or deleted) with 401 and a Bearer challenge, unlike a
-    list hidden from students (403, or 401 "user not authorized"). Say how to fix it, instead of treating courses as empty."""
-    if (r.status_code == 401 and "canvas-lms" in r.headers.get("www-authenticate", "")
-            and "not authorized" not in r.text):
+    list hidden from students (403, or 401 with "status": "unauthorized"). Say how to fix it, instead of treating
+    courses as empty. Keyed on the status field, not the message, which may be translated."""
+    if r.status_code == 401 and "canvas-lms" in r.headers.get("www-authenticate", ""):
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and body.get("status") == "unauthorized":
+            return
         school = "" if BASE == DEFAULT_BASE else f"CANVAS_BASE_URL={BASE} "
         raise RuntimeError(f"Canvas no longer accepts the saved token (expired or deleted). Make a new one: run "
-                           f"{school}uv run --script {os.path.abspath(__file__)} --setup")
+                           f"{school}uv run --script {os.path.abspath(__file__)} --setup, then open a new session")
 
 
 def _fetch(client, url: str, **kw) -> httpx.Response:
@@ -1656,6 +1662,15 @@ if __name__ == "__main__":
                 raise AssertionError("a hidden list passed")
             except httpx.HTTPStatusError as e:
                 assert is_hidden(e), e
+        # an expired token stops indexing with that message, and leaves the course's entry alone
+        def dead(path, params=None):
+            check_token(expired)
+        get, saved_files = dead, dict(_index["files"])
+        try:
+            fetch_course(77)
+            raise AssertionError("indexing went on with an expired token")
+        except RuntimeError as e:
+            assert "no longer accepts" in str(e) and 77 not in _index["files"] and _index["files"] == saved_files
         # the token is looked up under this school's address first; another school's token is never used
         looked, real_run = [], subprocess.run
         def fake_run(cmd, **kw):
