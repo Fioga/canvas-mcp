@@ -937,7 +937,7 @@ def read_file(file_id: int | str, start_page: int = 1, as_images: bool = False):
     (10 per call, from start_page) so you can read them visually.
     as_images=True: always return page images. Use it for math, formulas, graphs or tables: text
     extraction loses fractions, exponents and layout (e.g. f(x) = (2x+3)/(3-6x) comes out as "𝑓𝑓(𝑥𝑥) = 2𝑥𝑥 + 3 3 − 6𝑥𝑥").
-    When a result ends with "[course library: not set up]", answer first, then ask the user once whether to keep a copy
+    When a result contains "[course library: not set up]", answer first, then ask the user once whether to keep a copy
     of every Canvas file you open in Downloads/Canvas, one folder per course (files then open from there instead of
     being downloaded again, and they can browse them), and call keep_files with their answer.
     """
@@ -954,7 +954,12 @@ def read_file(file_id: int | str, start_page: int = 1, as_images: bool = False):
     out = read_content(f, name, data if data is not None else cached_download(f), start_page, as_images)
     if keep is None and not _asked[0]:
         _asked[0] = True
-        out = (out if isinstance(out, list) else [out]) + ["[course library: not set up]"]
+        # inside the first text block (always text): a separate block didn't reach Claude in a live test
+        status = "\n\n[course library: not set up]"
+        if isinstance(out, str):
+            out += status
+        else:
+            out[0] += status
     return out
 
 
@@ -1508,7 +1513,11 @@ if __name__ == "__main__":
             file_info = lambda fid, limit: (known[int(fid)], f"n{fid}.txt")
             _index["files"][1][1].extend([("module: X", "n1.txt", 1), ("module: X", "n2.txt", 2)])  # both in course "C"
             out = read_file(1)
-            assert out == ["# n1.txt\n\nhi", "[course library: not set up]"] and read_file(1) == "# n1.txt\n\nhi"
+            assert out == "# n1.txt\n\nhi\n\n[course library: not set up]" and read_file(1) == "# n1.txt\n\nhi"
+            _asked[0] = False
+            real_rc, read_content = read_content, lambda *a: ["# scan.pdf\n\nPages 1-1 follow as images.", "--- page 1 ---", "<image>"]
+            assert read_file(1)[:2] == ["# scan.pdf\n\nPages 1-1 follow as images.\n\n[course library: not set up]", "--- page 1 ---"]
+            read_content = real_rc
             assert not os.path.exists(os.path.join(SAVE_DIR, "C"))
             assert "On:" in keep_files(True) and read_json(SETTINGS_FILE) == {"library": True}
             fetched.clear()
