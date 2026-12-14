@@ -30,7 +30,7 @@ It belongs in `~/.claude/mcp-servers/canvas`. If you are reading this file from 
 git clone https://github.com/Fioga/canvas-mcp ~/.claude/mcp-servers/canvas
 ```
 If it is already there, update it with `git -C ~/.claude/mcp-servers/canvas pull` instead.
-If git asks for a login or says the repository was not found, the repository is private: they need a GitHub account, to accept the invite from its owner, and to sign in. If `gh` is missing, `brew install gh` installs it (or download it from https://cli.github.com). Then they run `gh auth login` and follow its steps, and you try again.
+The repository is public, so no GitHub account or sign-in is needed. If the clone fails, check the internet connection and try once more.
 
 ## 4. Check that it runs
 ```bash
