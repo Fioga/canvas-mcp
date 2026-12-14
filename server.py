@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["mcp>=1.2,<2", "httpx", "pypdfium2", "pillow"]
 # ///
-"""Read-only Canvas LMS MCP server (it only writes saved files to ~/Downloads/Canvas and its file index to ~/.cache/canvas-mcp). Token comes from the macOS Keychain; it is only ever sent to CANVAS_BASE_URL."""
+"""Read-only Canvas LMS MCP server (it only writes saved and kept files to ~/Downloads/Canvas, and its index and settings to ~/.cache/canvas-mcp). Token comes from the macOS Keychain; it is only ever sent to CANVAS_BASE_URL."""
 import base64
 import fcntl
 import functools
@@ -21,7 +21,7 @@ import time
 import zipfile
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
@@ -44,7 +44,9 @@ IMAGE_PAGES = 10  # page images per read_file call; each costs roughly 2k tokens
 IMAGE_LONG_SIDE = 1500  # px; keeps handwriting legible and stays under Claude's 1568 px image limit
 
 CACHE_SECONDS = 600  # the file index is refreshed in the background once it is older than 10 minutes
-INDEX_FILE = os.path.expanduser("~/.cache/canvas-mcp/index.json")  # survives restarts, so searches never wait on Canvas
+# survives restarts, so searches never wait on Canvas. "v2" holds pages too: older servers, still running in other
+# sessions until they restart, keep their own index.json, which they rewrite without the keys they don't know.
+INDEX_FILE = os.path.expanduser("~/.cache/canvas-mcp/index-v2.json")
 MAX_RESULTS = 150  # files per search; all 650+ at once (~120k chars) is more than Claude Code accepts from a tool
 MAX_INDEX_AGE = 12 * 3600  # an index older than this (e.g. overnight) is fetched again before answering
 RETRY_WAITS = (1, 3)  # seconds to wait before retrying a throttled request
@@ -339,26 +341,33 @@ def page_body(course_id: int, url: str) -> str:
         return ""
 
 
-def course_files(course_id: int):
+def course_files(course_id: int, hidden: list | None = None):
     """Yield (found_in, name, file_id) for files in a course's modules, pages linked from modules,
-    discussion/announcement attachments, and its Files section where students may list it."""
+    discussion/announcement attachments, and its Files section where students may list it;
+    and (found_in, title, page_url) for its pages: in modules, or in the pages list where students may see it.
+    Lists Canvas hides from students here are added to `hidden`."""
     def listing(what, params=None):
         try:
             return get(f"/api/v1/courses/{course_id}/{what}", params)
         except httpx.HTTPStatusError as e:
             if not is_hidden(e):
                 raise
+            if hidden is not None:
+                hidden.append(what)
             return []  # hidden from students, as UvA does with the Files section
     # start these now: they're slow (~1 s each) and don't depend on the modules
     lists = [(kind, PAGE_POOL.submit(listing, "discussion_topics", params))
              for kind, params in (("discussion", {}), ("announcement", {"only_announcements": "true"}))]
     files = PAGE_POOL.submit(listing, "files")
+    wiki = PAGE_POOL.submit(listing, "pages")
     try:
         modules = get(f"/api/v1/courses/{course_id}/modules", {"include[]": "items"})
     except httpx.HTTPStatusError as e:
         if not is_hidden(e):
             raise  # e.g. 429 or 5xx: temporary, so it must not be cached as "no files"
         modules = []
+        if hidden is not None:
+            hidden.append("modules")
     pages = []
     for m in modules:
         # Canvas leaves out "items" for big modules; fetch them separately then.
@@ -371,6 +380,7 @@ def course_files(course_id: int):
             elif it.get("type") == "File":
                 yield where, it.get("title", ""), it.get("content_id")
             elif it.get("type") == "Page" and it.get("page_url"):
+                yield where, it.get("title", ""), it["page_url"]
                 pages.append((f"{where} > page: {it.get('title')}", it["page_url"]))
     # Weekly pages often link slides that are in no module (UvA: hundreds of files across courses).
     bodies = PAGE_POOL.map(page_body, [course_id] * len(pages), [url for _, url in pages])
@@ -383,6 +393,9 @@ def course_files(course_id: int):
                 yield f"{kind}: {t.get('title')}", a.get("display_name", ""), a.get("id")
     for f in files.result():  # last, so a file also in a module keeps its more telling module location
         yield "course files", f.get("display_name", ""), f.get("id")
+    for pg in wiki.result():
+        if pg.get("url"):
+            yield "course pages", pg.get("title", ""), pg["url"]
 
 
 # The file index: courses -> [fetched_at, courses]; files -> {course_id: [fetched_at, [(found_in, name, file_id)]]}.
@@ -398,8 +411,8 @@ def _read_index_file() -> dict | None:
     try:
         with open(INDEX_FILE) as f:
             d = json.load(f)
-        return {"courses": d["courses"], "files": {int(k): [t, [tuple(x) for x in v]] for k, (t, v) in d["files"].items()}}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"courses": d["courses"], "files": {int(k): [e[0], [tuple(x) for x in e[1]], *e[2:]] for k, e in d["files"].items()}}
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         return None  # no index yet, or a broken one: it is rebuilt from Canvas
 
 
@@ -460,7 +473,8 @@ def fetch_course(course_id: int) -> str | None:
     """Index one course; returns an error line instead of raising. course_files raises on temporary errors,
     so a failed fetch keeps the course's previous files instead of replacing them with "none"."""
     try:
-        _index["files"][course_id] = [time.time(), list(course_files(course_id))]
+        hidden = []
+        _index["files"][course_id] = [time.time(), list(course_files(course_id, hidden)), sorted(set(hidden))]
         return None
     except httpx.HTTPError as e:
         return short_error(e)
@@ -587,6 +601,69 @@ def save_path(folder: str, name: str, size: int | None) -> tuple[str, bool]:
     return path, False
 
 
+SETTINGS_FILE = os.path.expanduser("~/.cache/canvas-mcp/settings.json")  # {"library": true/false}, set by keep_files
+LIBRARY_FILE = os.path.expanduser("~/.cache/canvas-mcp/library.json")  # file id -> [path, size, modified_at] of its copy
+_asked = [False]  # this server already asked Claude to offer the library
+
+
+def read_json(path: str) -> dict:
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_json(path: str, change) -> None:
+    """change(d) under a lock, then an atomic replace: sessions writing at once never lose each other's entries."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".write-lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        d = read_json(path)
+        change(d)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(d, f)
+        os.replace(tmp, path)
+
+
+def course_of(file_id: int) -> str:
+    """The name of the course whose index lists this file, for its folder; "" (the top folder) if none does."""
+    load_index()
+    names = {c["id"]: c["name"] for c in (_index["courses"] or [0, []])[1]}
+    return next((names.get(cid, "") for cid, e in _index["files"].items() if any(x[2] == file_id for x in e[1])), "")
+
+
+def stored(f: dict, name: str, folder: str, limit: int) -> tuple[str, bool]:
+    """The file's copy in SAVE_DIR/<folder>, downloaded unless the copy there is current; and whether it was.
+    A newer version replaces the copy this made, unless the user changed that copy; other files are never overwritten."""
+    stamp = [f.get("size"), f.get("modified_at") or f.get("updated_at")]
+    target = os.path.join(SAVE_DIR, safe_name(folder)) if folder.strip() else SAVE_DIR
+    old = read_json(LIBRARY_FILE).get(str(f["id"]))
+    if not (isinstance(old, list) and len(old) == 3 and isinstance(old[0], str)):
+        old = None  # none, or an entry of the wrong shape: as if untracked
+    mine = old is not None and os.path.isfile(old[0]) and os.path.getsize(old[0]) == old[1]  # as this left it
+    current = mine and old[1:] == stamp
+    here = mine and os.path.dirname(old[0]) == target
+    if current and here:
+        return old[0], True
+    path, same = (old[0], False) if here else save_path(folder, name, f.get("size"))
+    if not same:  # (same: a same-size file by that name, e.g. saved before the library kept track)
+        data = None if current else download(f["url"], limit)  # first, so a failed download leaves nothing behind
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.{os.getpid()}.part")
+        if current:  # an up-to-date copy in another folder: copy it rather than download again
+            shutil.copyfile(old[0], tmp)
+        else:
+            with open(tmp, "wb") as out:
+                out.write(data)
+        os.replace(tmp, path)
+    if not current:  # the library keeps pointing at its current copy
+        update_json(LIBRARY_FILE, lambda d: d.update({str(f["id"]): [path, *stamp]}))
+    return path, same
+
+
 OMML = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 
 
@@ -696,6 +773,35 @@ def read_pdf(name: str, data: bytes, start_page: int, as_images: bool = False) -
     return out
 
 
+# What is known about one school's Canvas, keyed by its address: added to canvas_get's description there only.
+SCHOOL_NOTES = {
+    "canvas.uva.nl": "At UvA (this school): slides and readings are mostly linked from weekly module pages rather than "
+                     "listed as files; find_files searches those pages too.",
+}
+LISTS = {"files": "Files section", "pages": "pages list", "modules": "modules", "discussion_topics": "discussions"}
+
+
+def school_notes() -> str:
+    """Notes for this school: the known ones, plus the lists the index found hidden in every course (2 or more)."""
+    notes = [SCHOOL_NOTES[urlparse(BASE).netloc]] if urlparse(BASE).netloc in SCHOOL_NOTES else []
+    try:  # runs at import: an odd index must never stop the server, or the updater that would fix it
+        load_index()
+        entries = [e for e in _index["files"].values() if len(e) > 2]
+        hidden = [LISTS[w] for w in LISTS if len(entries) > 1 and all(w in e[2] for e in entries)]
+    except Exception:
+        entries, hidden = [], []
+    if hidden:
+        notes.append(f"At this school students can't list a course's {', '.join(hidden)} (hidden in all {len(entries)} "
+                     "courses): don't ask canvas_get for them; find_files searches everything that is visible.")
+    return "".join(f"\n    {n}" for n in notes)
+
+
+def for_this_school(fn):
+    """Fill in this school's address and notes in a tool's description, so each school's Claude sees its own."""
+    fn.__doc__ = fn.__doc__.replace("{BASE}", BASE).rstrip() + school_notes() + "\n"
+    return fn
+
+
 @mcp.tool()
 def list_courses() -> list:
     """List the user's active Canvas courses (id, name, course_code)."""
@@ -704,6 +810,7 @@ def list_courses() -> list:
 
 
 @mcp.tool()
+@for_this_school
 def canvas_get(path: str, params: dict | None = None):
     """Read-only GET on any Canvas REST API path (https://canvas.instructure.com/doc/api/).
 
@@ -715,10 +822,11 @@ def canvas_get(path: str, params: dict | None = None):
       /api/v1/announcements                    (params: {"context_codes[]": "course_:id"})
       /api/v1/users/self/enrollments           (current grades per course)
       /api/v1/courses/:id/students/submissions (params: {"student_ids[]": "self"})
-      /api/v1/courses/:id/pages/:url           (a single page works; listing pages is blocked)
-    Many schools block course file lists, page lists and quizzes for students (UvA does): use find_files instead.
+      /api/v1/courses/:id/pages/:url           (one page; find_files gives every page's page_path)
+    Schools may hide course file lists, page lists and modules from students: find_files searches what is visible.
     Quiz questions are never readable through the API for students (403): they only show inside an attempt in the browser.
     HTML fields (body, message, description, syllabus_body) come back as plain text.
+    Times (due_at, posted_at...) are UTC (ending in Z): convert to the user's time zone before naming a day.
     To read a file, use read_file; to save one to the user's Mac, use save_file.
     """
     return clean_html(get(path, params))
@@ -726,8 +834,8 @@ def canvas_get(path: str, params: dict | None = None):
 
 @mcp.tool()
 def find_files(query: str = "", course_id: int | None = None, refresh: bool = False) -> list:
-    """Find course files by name in modules, pages linked from modules, discussion/announcement attachments
-    and the Files section (where the school lets students list it), across all courses or one.
+    """Find course files and pages by name in modules, pages linked from modules, discussion/announcement attachments,
+    the Files section and the pages list (where the school lets students see them), across all courses or one.
 
     query: words that must all appear in the file name or its found_in (module name and section header),
     case-insensitive, so "week 3" or "lecture 5" works; empty lists every file. Each file is listed once.
@@ -740,6 +848,8 @@ def find_files(query: str = "", course_id: int | None = None, refresh: bool = Fa
     missing: pass refresh=True when the user says something was just added or a file they expect isn't found.
     With refresh=True also pass course_id whenever the course is known: ~2 s for one course, ~20 s for all.
     Returns one entry per course with matches: {course, course_id, files: [{file_id, name, found_in}]}.
+    Canvas pages (a course manual, a weekly overview, exam info) have page_path instead of file_id:
+    read one with canvas_get(page_path).
     A course that could not be searched right now has "error" instead of "files"; ask again later.
     Over 150 matches, it returns a note and "matching_files" counts per course instead: narrow the search.
     Pass a result's file_id to read_file to read it, or to save_file to save it to the user's Mac.
@@ -767,12 +877,14 @@ def find_files(query: str = "", course_id: int | None = None, refresh: bool = Fa
             out.append({"course": c["name"], "course_id": c["id"], "error": f"could not be searched: {errors[c['id']]}"})
             continue
         hits = []
-        for where, name, fid in _index["files"].get(c["id"], [0, []])[1]:
+        for where, name, ref in _index["files"].get(c["id"], [0, []])[1]:
             text = f"{name} {where}".lower().replace("_", " ")  # "Lecture_2_x.pdf" has no word breaks otherwise
-            if fid in seen or not all(w.search(text) for w in words):
+            key = (c["id"], ref) if isinstance(ref, str) else ref  # file ids are unique across courses, page urls aren't
+            if key in seen or not all(w.search(text) for w in words):
                 continue
-            seen.add(fid)
-            hits.append({"file_id": fid, "name": name, "found_in": where})
+            seen.add(key)
+            hits.append({"page_path": f"/api/v1/courses/{c['id']}/pages/{ref}", "name": name, "found_in": where}
+                        if isinstance(ref, str) else {"file_id": ref, "name": name, "found_in": where})
         if hits:
             entry = _index["files"][c["id"]]
             age = {"indexed_minutes_ago": int((time.time() - entry[0]) / 60)} if is_stale(entry) else {}
@@ -785,9 +897,18 @@ def find_files(query: str = "", course_id: int | None = None, refresh: bool = Fa
     return out
 
 
+def local_time(stamp: str | None) -> str | None:
+    """Canvas's UTC time in the Mac's own time zone: an 11:59 pm deadline in Toronto is 04:59Z the next day."""
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().strftime("%a %Y-%m-%d %H:%M %Z")
+    except (AttributeError, ValueError):  # missing or unexpected: pass it on rather than lose the whole list
+        return stamp
+
+
 @mcp.tool()
 def upcoming(days: int = 14) -> list:
-    """Deadlines and to-dos across all courses from today until `days` days ahead, soonest first."""
+    """Deadlines and to-dos across all courses from today until `days` days ahead, soonest first.
+    "due" is already in the user's local time."""
     today = date.today()
     items = get("/api/v1/planner/items", {"start_date": today.isoformat(), "end_date": (today + timedelta(days=days)).isoformat()})
     out = []
@@ -797,27 +918,47 @@ def upcoming(days: int = 14) -> list:
             "course": it.get("context_name"),
             "type": it.get("plannable_type"),
             "title": (it.get("plannable") or {}).get("title"),
-            "due": it.get("plannable_date"),
+            "due": it.get("plannable_date"),  # UTC, so sorting works; converted below
             "submitted": sub.get("submitted"),
             "graded": sub.get("graded"),
             "missing": sub.get("missing"),
         })
-    return sorted(out, key=lambda x: x["due"] or "")
+    return [x | {"due": local_time(x["due"])} for x in sorted(out, key=lambda x: x["due"] or "")]
 
 
 @mcp.tool()
+@for_this_school
 def read_file(file_id: int | str, start_page: int = 1, as_images: bool = False):
     """Download a Canvas file and return its contents. Supports PDFs, PowerPoint (.pptx), Word (.docx) and plain-text files.
 
     Use this for ANY Canvas file, including PDF links found in page, syllabus or announcement text:
-    pass the link as-is (e.g. https://canvas.uva.nl/courses/1/files/123?verifier=...&wrap=1) or just the id.
+    pass the link as-is (e.g. {BASE}/courses/1/files/123?verifier=...&wrap=1) or just the id.
     PDFs with text come back as text per page. Scanned or handwritten PDFs come back as page images
     (10 per call, from start_page) so you can read them visually.
     as_images=True: always return page images. Use it for math, formulas, graphs or tables: text
     extraction loses fractions, exponents and layout (e.g. f(x) = (2x+3)/(3-6x) comes out as "𝑓𝑓(𝑥𝑥) = 2𝑥𝑥 + 3 3 − 6𝑥𝑥").
+    When a result ends with "[course library: not set up]", answer first, then ask the user once whether to keep a copy
+    of every Canvas file you open in Downloads/Canvas, one folder per course (files then open from there instead of
+    being downloaded again, and they can browse them), and call keep_files with their answer.
     """
     f, name = file_info(file_id, MAX_FILE_BYTES)
-    data = cached_download(f)
+    keep = read_json(SETTINGS_FILE).get("library")
+    data = None
+    if keep:
+        try:
+            path, _ = stored(f, name, course_of(f["id"]), MAX_FILE_BYTES)
+            with open(path, "rb") as h:
+                data = h.read()
+        except OSError:  # e.g. Downloads full or not writable: the library is a convenience, the read must still work
+            pass
+    out = read_content(f, name, data if data is not None else cached_download(f), start_page, as_images)
+    if keep is None and not _asked[0]:
+        _asked[0] = True
+        out = (out if isinstance(out, list) else [out]) + ["[course library: not set up]"]
+    return out
+
+
+def read_content(f: dict, name: str, data: bytes, start_page: int, as_images: bool):
     ctype = f.get("content-type", "")
     if ctype == "application/pdf" or data[:5] == b"%PDF-":
         return read_pdf(name, data, start_page, as_images)
@@ -834,8 +975,9 @@ def save_file(file_id: int | str | list[int | str], folder: str = "") -> str:
 
     Use when the user asks to download files rather than to read them. file_id: one id from find_files or any
     Canvas file link, or a list of them to save several at once (e.g. "all week 3 slides": find_files, then one
-    save_file call with every id from the same course). folder: one subfolder name, normally the course name.
-    Files up to 500 MB. A file already saved with the same size is not downloaded again; others are never overwritten.
+    save_file call with every id from the same course). folder: one subfolder name; leave it empty for the course name.
+    Files up to 500 MB. A file already saved and unchanged on Canvas is not downloaded again. A newer version replaces
+    the copy saved before unless the user changed that copy; other files are never overwritten.
     """
     if not isinstance(file_id, list):
         return save_one(file_id, folder)
@@ -848,17 +990,23 @@ def save_file(file_id: int | str | list[int | str], folder: str = "") -> str:
     return "\n".join(out)
 
 
+@mcp.tool()
+def keep_files(keep: bool) -> str:
+    """Turn the user's course library on or off. On: every file read_file opens is also kept in
+    ~/Downloads/Canvas/<course name>/ and opened from there while Canvas reports it unchanged. Off: files are only
+    kept in a hidden cache. Call it only with the user's own answer."""
+    update_json(SETTINGS_FILE, lambda d: d.update(library=keep))
+    return (f"On: files you open are kept in {SAVE_DIR}/<course name>/." if keep else
+            "Off: files you open are not kept in Downloads.")
+
+
 def save_one(file_id: int | str, folder: str) -> str:
     f, name = file_info(file_id, MAX_SAVE_BYTES)
-    path, saved = save_path(folder, name, f.get("size"))
+    # shortcut: stored() holds the whole file in memory (fine up to 500 MB); stream to disk if bigger files are needed
+    path, saved = stored(f, name, folder.strip() or course_of(f["id"]), MAX_SAVE_BYTES)
     if saved:
         return f"Already saved: {path}"
-    # shortcut: holds the whole file in memory (fine up to 500 MB); stream to disk if bigger files are needed
-    data = download(f["url"], MAX_SAVE_BYTES)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "xb") as out:  # "x": fail rather than overwrite a file that appeared meanwhile
-        out.write(data)
-    return f"Saved {name} ({len(data) / 2**20:.1f} MB) to {path}"
+    return f"Saved {name} ({os.path.getsize(path) / 2**20:.1f} MB) to {path}"
 
 
 def selftest_passes(folder: str) -> bool:
@@ -1067,6 +1215,16 @@ if __name__ == "__main__":
             _index_mtime[0] = 0
             if os.path.exists(INDEX_FILE):
                 os.remove(INDEX_FILE)
+        reset_index()  # the tool descriptions loaded the real index at import: the tests start from an empty one
+        for odd in ('{"courses": [1, []], "files": {"1": [5]}}', '{"courses": [1, []], "files": {"1": [5, [], 7]}}', "[]"):
+            with open(INDEX_FILE, "w") as h:
+                h.write(odd)
+            _index_mtime[0] = 0
+            school_notes()  # an odd index never stops the server from starting
+            _index.update(courses=None, files={})
+        _index["files"] = {1: [time.time(), [], 7], 2: [time.time(), [], 7]}  # hidden lists of the wrong type
+        assert school_notes() in ("", SCHOOL_NOTES.get(urlparse(BASE).netloc, "x").join(["\n    ", ""]))
+        reset_index()
         RETRY_WAITS = (0, 0)
         req = httpx.Request("GET", BASE + "/x")
         class Client:  # hands out canned responses
@@ -1149,9 +1307,47 @@ if __name__ == "__main__":
             return fake.get(path, [])
         list_courses = lambda: [{"id": 1, "name": "C"}]
         reset_index()
+        P = "/api/v1/courses/1/pages/"
         assert find_files("") == [{"course": "C", "course_id": 1, "files": [
             {"file_id": 1, "name": "a.pdf", "found_in": "module: Week 1"},
+            {"page_path": P + "w1", "name": "Week 1 page", "found_in": "module: Week 1"},
+            {"page_path": P + "lk", "name": "Locked", "found_in": "module: Week 1"},
             {"file_id": 2, "name": "clip.pptx", "found_in": "module: Week 1 > page: Week 1 page"}]}]
+        # pages the school lets students list are found too; a page also in a module keeps its module location
+        fake["/api/v1/courses/1/pages"] = [{"url": "w1", "title": "Week 1 page"}, {"url": "manual", "title": "Course manual"}]
+        reset_index()
+        assert find_files("manual") == [{"course": "C", "course_id": 1, "files": [
+            {"page_path": P + "manual", "name": "Course manual", "found_in": "course pages"}]}]
+        assert [x.get("found_in") for g in find_files("week 1 page") for x in g["files"] if "page_path" in x] == ["module: Week 1"]
+        assert _index["files"][1][2] == []  # nothing hidden here
+        # lists hidden in every course become a note in canvas_get's description; one course isn't enough to tell
+        def get(path, params=None):
+            if path.endswith(("/files", "/pages", "/pages/lk")):
+                raise http_error(404)
+            return fake.get(path, [])
+        reset_index()
+        find_files("")
+        real_base, BASE = BASE, "https://canvas.uni.example"  # a school with no notes of its own
+        assert _index["files"][1][2] == ["files", "pages"] and school_notes() == "", school_notes()
+        list_courses = lambda: [{"id": 1, "name": "C"}, {"id": 5, "name": "D"}]
+        reset_index()
+        find_files("")
+        assert "can't list a course's Files section, pages list (hidden in all 2 courses)" in school_notes(), school_notes()
+        BASE = "https://canvas.uva.nl"
+        assert school_notes().count("At UvA") == 1
+        BASE = "https://q.utoronto.ca"
+        assert "UvA" not in school_notes() and "{BASE}" not in for_this_school(read_file).__doc__  # read_file's own docstring is
+        BASE = real_base                                                                           # already filled in: no-op
+        def doc(): "link {BASE}/x"
+        assert for_this_school(doc).__doc__.startswith(f"link {BASE}/x")
+        fake.pop("/api/v1/courses/1/pages")
+        def get(path, params=None):
+            if path.endswith("/pages/lk"):
+                raise http_error(403)
+            return fake.get(path, [])
+        list_courses = lambda: [{"id": 1, "name": "C"}]
+        reset_index()
+        find_files("")
 
         # the index survives a restart: a new server answers from disk without asking Canvas
         save_index()
@@ -1271,7 +1467,73 @@ if __name__ == "__main__":
                 cached_download({**f, "id": 100 + n, "url": "x" * 6})
             assert sum(os.path.getsize(os.path.join(FILE_CACHE, n)) for n in os.listdir(FILE_CACHE)) <= 36
             FILE_CACHE_BYTES = 300 * 2**20
+
+            # the library: one folder per course, reused while unchanged, replaced by a newer version unless the user
+            # changed the copy (then the new one goes next to it)
+            SAVE_DIR, LIBRARY_FILE, SETTINGS_FILE = (os.path.join(t, n) for n in ("Canvas", "library.json", "settings.json"))
+            fetched.clear()
+            g = {"id": 7, "size": 3, "modified_at": "a", "url": "one"}
+            p1, same = stored(g, "s.pdf", "Course", 99)
+            assert p1 == os.path.join(SAVE_DIR, "Course", "s.pdf") and not same and open(p1, "rb").read() == b"one"
+            assert stored(g, "s.pdf", "Course", 99) == (p1, True) and fetched == ["one"]
+            assert stored({**g, "modified_at": "b", "url": "two"}, "s.pdf", "Course", 99) == (p1, False)
+            assert open(p1, "rb").read() == b"two"
+            with open(p1, "ab") as h:
+                h.write(b" + my notes")
+            p3, _ = stored({**g, "modified_at": "c", "url": "tri"}, "s.pdf", "Course", 99)
+            assert p3.endswith("s (2).pdf") and open(p1, "rb").read() == b"two + my notes" and open(p3, "rb").read() == b"tri"
+            assert not [n for n in os.listdir(os.path.dirname(p1)) if n.startswith(".")]  # no temp files left behind
+            # another folder asked for (save_file folder=...): a copy there, made from the current one without downloading
+            fetched.clear()
+            g3 = {**g, "modified_at": "c", "url": "tri"}
+            pe, same = stored(g3, "s.pdf", "Exam", 99)
+            assert pe == os.path.join(SAVE_DIR, "Exam", "s.pdf") and not same and open(pe, "rb").read() == b"tri" and fetched == []
+            assert stored(g3, "s.pdf", "Exam", 99) == (pe, True) and stored(g3, "s.pdf", "Course", 99) == (p3, True)
+            update_json(LIBRARY_FILE, lambda d: d.update({"7": [1]}))  # an entry of the wrong shape counts as none
+            assert stored(g3, "s.pdf", "Course", 99) == (p3, True) and fetched == []
+            real_dl = download
+            def download(url, limit=0):
+                raise httpx.ConnectError("offline")
+            try:
+                stored({**g, "id": 70, "url": "x"}, "new.pdf", "Fresh", 99)
+                raise AssertionError("no download, yet stored")
+            except httpx.ConnectError:
+                assert not os.path.exists(os.path.join(SAVE_DIR, "Fresh"))  # a failed download leaves nothing behind
+            download = real_dl
+
+            # read_file asks once; with the library on, files go to their course's folder and open from there
+            real_info = file_info
+            known = {1: {"id": 1, "size": 2, "modified_at": "a", "url": "hi", "content-type": "text/plain"},
+                     2: {"id": 2, "size": 2, "modified_at": "a", "url": "yo", "content-type": "text/plain"}}
+            file_info = lambda fid, limit: (known[int(fid)], f"n{fid}.txt")
+            _index["files"][1][1].extend([("module: X", "n1.txt", 1), ("module: X", "n2.txt", 2)])  # both in course "C"
+            out = read_file(1)
+            assert out == ["# n1.txt\n\nhi", "[course library: not set up]"] and read_file(1) == "# n1.txt\n\nhi"
+            assert not os.path.exists(os.path.join(SAVE_DIR, "C"))
+            assert "On:" in keep_files(True) and read_json(SETTINGS_FILE) == {"library": True}
+            fetched.clear()
+            assert read_file(1) == "# n1.txt\n\nhi" and read_file(1) == "# n1.txt\n\nhi" and fetched == ["hi"]
+            assert os.path.isfile(os.path.join(SAVE_DIR, "C", "n1.txt"))
+            assert save_file(1).startswith("Already saved: " + os.path.join(SAVE_DIR, "C", "n1.txt"))
+            os.chmod(os.path.join(SAVE_DIR, "C"), 0o500)  # an unwritable folder: the read still works
+            assert read_file(2) == "# n2.txt\n\nyo"
+            os.chmod(os.path.join(SAVE_DIR, "C"), 0o700)
+            keep_files(False)
+            assert read_file(2) == "# n2.txt\n\nyo" and not os.path.exists(os.path.join(SAVE_DIR, "C", "n2.txt"))
+            file_info = real_info
         download, FILE_CACHE = real_download, real_cache
+
+        # deadlines come in UTC; the user sees their own clock and day
+        real_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "America/Toronto"
+        time.tzset()
+        get = lambda path, params=None: [{"context_name": "C", "plannable_date": "2026-12-16T04:59:00Z", "plannable": {"title": "late"}},
+                                         {"plannable_date": "2026-12-15T10:00:00Z", "plannable": {"title": "early"}}, {}]
+        got = upcoming()
+        assert [x["title"] for x in got] == [None, "early", "late"] and got[2]["due"] == "Tue 2026-12-15 23:59 EST", got
+        assert got[0]["due"] is None and local_time("soon") == "soon"
+        os.environ.pop("TZ") if real_tz is None else os.environ.update(TZ=real_tz)
+        time.tzset()
 
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
