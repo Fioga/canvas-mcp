@@ -101,10 +101,13 @@ LIST_POOL = ThreadPoolExecutor(8)  # pages 2..N of one list; its tasks never wai
 
 @functools.cache  # read once per server start, so a Keychain access prompt (if enabled) shows at most once
 def keychain_token() -> str:
-    r = subprocess.run(
-        ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
-        capture_output=True, text=True,
-    )
+    """The token saved for this school: setup files it under the school's address, so a config that lost its
+    CANVAS_BASE_URL can't send a Toronto token to the default school. Tokens saved before that ("canvas") still work."""
+    for account in (urlparse(BASE).netloc, "canvas"):
+        r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            break
     if r.returncode != 0 or not r.stdout.strip():
         school = "" if BASE == DEFAULT_BASE else f"CANVAS_BASE_URL={BASE} "
         raise RuntimeError(f"No Canvas token yet. Run: {school}uv run --script {os.path.abspath(__file__)} --setup")
@@ -193,12 +196,22 @@ def setup() -> int:
         return 1
     # security -i reads the command from stdin, so the token never shows up in a process list
     subprocess.run(["/usr/bin/security", "-i"], capture_output=True, text=True,
-                   input=f'add-generic-password -U -s {KEYCHAIN_SERVICE} -a canvas -w "{token}"\n')
+                   input=f'add-generic-password -U -s {KEYCHAIN_SERVICE} -a {urlparse(BASE).netloc} -w "{token}"\n')
     if keychain_token() != token:
         print("Couldn't save the token in the Keychain.")
         return 1
     print(f"Saved. Signed in to {BASE} as {name}, with {len(list_courses())} active courses.")
     return 0
+
+
+def check_token(r: httpx.Response) -> None:
+    """Canvas answers a token it no longer accepts (expired or deleted) with 401 and a Bearer challenge, unlike a
+    list hidden from students (403, or 401 "user not authorized"). Say how to fix it, instead of treating courses as empty."""
+    if (r.status_code == 401 and "canvas-lms" in r.headers.get("www-authenticate", "")
+            and "not authorized" not in r.text):
+        school = "" if BASE == DEFAULT_BASE else f"CANVAS_BASE_URL={BASE} "
+        raise RuntimeError(f"Canvas no longer accepts the saved token (expired or deleted). Make a new one: run "
+                           f"{school}uv run --script {os.path.abspath(__file__)} --setup")
 
 
 def _fetch(client, url: str, **kw) -> httpx.Response:
@@ -208,6 +221,7 @@ def _fetch(client, url: str, **kw) -> httpx.Response:
         if wait is None or not (r.status_code == 429 or r.status_code == 403 and "rate limit" in r.text.lower()):
             break
         time.sleep(wait)
+    check_token(r)
     r.raise_for_status()
     return r
 
@@ -263,6 +277,7 @@ def download(url: str, limit: int = MAX_FILE_BYTES) -> bytes:
             r = httpx.get(loc, follow_redirects=True, timeout=120)  # signed storage link: never send the token there
         else:
             raise RuntimeError(f"unexpected download redirect to {urlparse(loc).netloc or loc!r}")
+    check_token(r)
     r.raise_for_status()
     if len(r.content) > limit:
         raise RuntimeError(f"file is larger than {limit // 2**20} MB")
@@ -1622,6 +1637,41 @@ if __name__ == "__main__":
         os.environ.pop("TZ") if real_tz is None else os.environ.update(TZ=real_tz)
         time.tzset()
 
+        # an expired token says so (and how to fix it) instead of looking like a hidden list
+        expired = httpx.Response(401, headers={"www-authenticate": 'Bearer realm="canvas-lms"'},
+                                 json={"errors": [{"message": "Invalid access token."}]}, request=httpx.Request("GET", BASE + "/x"))
+        class Once:
+            def __init__(self, r): self.r = r
+            def get(self, url, **kw): return self.r
+        try:
+            _fetch(Once(expired), "u")
+            raise AssertionError("an expired token passed")
+        except RuntimeError as e:
+            assert "--setup" in str(e) and "no longer accepts" in str(e)
+        for hidden in (httpx.Response(403, json={"status": "unauthorized"}, request=httpx.Request("GET", BASE + "/x")),
+                       httpx.Response(401, headers={"www-authenticate": 'Bearer realm="canvas-lms"'}, request=httpx.Request("GET", BASE + "/x"),
+                                      json={"status": "unauthorized", "errors": [{"message": "user not authorized to perform that action"}]})):
+            try:
+                _fetch(Once(hidden), "u")
+                raise AssertionError("a hidden list passed")
+            except httpx.HTTPStatusError as e:
+                assert is_hidden(e), e
+        # the token is looked up under this school's address first; another school's token is never used
+        looked, real_run = [], subprocess.run
+        def fake_run(cmd, **kw):
+            looked.append(cmd[cmd.index("-a") + 1])
+            ok = cmd[cmd.index("-a") + 1] == "canvas.toronto.example"
+            return subprocess.CompletedProcess(cmd, 0 if ok else 44, "tok\n" if ok else "", "")
+        subprocess.run, real_base = fake_run, BASE
+        BASE = "https://canvas.toronto.example"
+        assert keychain_token.__wrapped__() == "tok" and looked == ["canvas.toronto.example"]
+        BASE, looked[:] = "https://canvas.uva.nl", []
+        try:
+            keychain_token.__wrapped__()
+            raise AssertionError("used another school's token")
+        except RuntimeError as e:
+            assert "No Canvas token" in str(e) and looked == ["canvas.uva.nl", "canvas"]
+        subprocess.run, BASE = real_run, real_base
         # reading an inbox message through canvas_get leaves it unread
         asked = []
         get = lambda path, params=None: asked.append(params) or {}

@@ -7,7 +7,7 @@ You are setting this up for the person you are talking to, on their own Mac, wit
 **The only things they do:**
 - approve your commands when Claude asks for permission;
 - the Canvas token: a few clicks on a page that opens for them, and one paste into a small window (step 5);
-- only if needed: click Install when macOS offers developer tools, or sign in to GitHub (step 3);
+- only if needed: click Install when macOS offers developer tools (step 3);
 - at the end, open a new Claude session.
 
 **Never accept a Canvas token in the chat.** The token goes only into the window in step 5. If they paste one into the chat anyway, tell them to delete that token in Canvas (Account > Settings, the trash icon next to it) and make a new one in step 5, because the chat keeps a copy.
@@ -59,4 +59,8 @@ If `claude` is not found, add this entry under `"mcpServers"` in `~/.claude.json
 ```
 
 ## 7. Finish
-Tell them it's done, and that it works in any new Claude session: open one and ask something like "what's due this week on Canvas?" or "find the week 1 lecture slides". The connector shows up as "canvas". (This session can't see it yet.) Also tell them it keeps itself up to date: new versions arrive on their own from the next session on.
+Tell them it's done, and that it works in any new Code session: open one and ask something like "what's due this week on Canvas?" or "find the week 1 lecture slides". The connector shows up as "canvas". (This session can't see it yet.)
+Then tell them these three things, in plain words:
+- It updates itself from one GitHub account (github.com/Fioga/canvas-mcp). To stop that and keep the current version: `git -C ~/.claude/mcp-servers/canvas remote remove origin`.
+- The Canvas token works like their password for Canvas: the connector only reads, but anyone holding the token could do more. If they ever want to stop, deleting the token in Canvas (Account > Settings) cuts it off at once.
+- How to remove it completely is at the end of README.md in that folder; you can do it for them on request.
