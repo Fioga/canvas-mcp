@@ -33,7 +33,7 @@ function run(argv) {
   const config = $.WKWebViewConfiguration.alloc.init;
   config.userContentController.addScriptMessageHandlerName($.CanvasTokenHandler.alloc.init, 'canvas');
 
-  const W = 520, H = 560;
+  const W = 440, H = 360;
   const win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(
     $.NSMakeRect(0, 0, W, H), $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskFullSizeContentView,
     $.NSBackingStoreBuffered, false);
@@ -43,7 +43,7 @@ function run(argv) {
   win.releasedWhenClosed = false;
   [$.NSWindowCloseButton, $.NSWindowMiniaturizeButton, $.NSWindowZoomButton]
     .forEach((b) => { win.standardWindowButton(b).hidden = true; });
-  win.backgroundColor = $.NSColor.colorWithSRGBRedGreenBlueAlpha(13 / 255, 33 / 255, 30 / 255, 1);  // no white flash
+  win.backgroundColor = $.NSColor.colorWithSRGBRedGreenBlueAlpha(26 / 255, 26 / 255, 29 / 255, 1);  // no white flash
   win.appearance = $.NSAppearance.appearanceNamed($.NSAppearanceNameDarkAqua);
   win.level = $.NSFloatingWindowLevel;  // stays above the browser while they copy the token
 

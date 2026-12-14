@@ -7,12 +7,12 @@
 <title>Connect your Canvas</title>
 <style>
   :root {
-    --ink: #0D211E;
-    --ink-deep: #081614;
-    --line: #7FB3A2;
-    --foil: #D9D3C3;
-    --text: #ECEAE3;
-    --muted: #8FA79F;
+    --ink: #1A1A1D;
+    --ink-deep: #121214;
+    --line: #B4B4BE;
+    --foil: #DCDCE0;
+    --text: #F2F2F4;
+    --muted: #9C9CA6;
     --serif: "New York", ui-serif, "Iowan Old Style", Georgia, serif;
     --sans: -apple-system, system-ui, "Helvetica Neue", sans-serif;
   }
@@ -20,7 +20,7 @@
   html, body { height: 100%; }
   body {
     background:
-      radial-gradient(120% 90% at 88% 4%, #173A34 0%, transparent 58%),
+      radial-gradient(120% 90% at 88% 4%, #2A2A2F 0%, transparent 58%),
       radial-gradient(90% 70% at 0% 100%, var(--ink-deep) 0%, transparent 70%),
       var(--ink);
     color: var(--text);
@@ -37,13 +37,13 @@
   }
   /* certificate frame */
   .frame {
-    position: fixed; inset: 12px; border: 1px solid rgba(127,179,162,.22); border-radius: 14px; pointer-events: none;
+    position: fixed; inset: 9px; border: 1px solid rgba(180,180,190,.16); border-radius: 12px; pointer-events: none;
   }
   .frame::before {
-    content: ""; position: absolute; inset: 4px; border: 1px solid rgba(127,179,162,.08); border-radius: 10px;
+    content: ""; position: absolute; inset: 3px; border: 1px solid rgba(180,180,190,.06); border-radius: 9px;
   }
   svg.rosette {
-    position: fixed; width: 640px; height: 640px; right: -290px; top: -290px; pointer-events: none;
+    position: fixed; width: 500px; height: 500px; right: -230px; top: -230px; pointer-events: none;
     -webkit-mask-image: radial-gradient(circle at 50% 50%, #000 0%, rgba(0,0,0,.75) 38%, transparent 64%);
             mask-image: radial-gradient(circle at 50% 50%, #000 0%, rgba(0,0,0,.75) 38%, transparent 64%);
   }
@@ -55,37 +55,36 @@
   @keyframes engrave { to { stroke-dashoffset: 0; } }
   @media (prefers-reduced-motion: reduce) { svg.rosette path { animation: none; stroke-dashoffset: 0; } }
 
-  main { position: relative; padding: 58px 56px 40px; height: 100%; display: flex; flex-direction: column; }
+  main { position: relative; padding: 38px 36px 26px; }
   h1 {
-    font: 400 38px/1.08 var(--serif); letter-spacing: -.015em; color: var(--text);
+    font: 400 29px/1.1 var(--serif); letter-spacing: -.01em; color: var(--text);
   }
-  .lede { margin-top: 12px; color: var(--muted); }
-  ol { list-style: none; padding: 0; margin-top: 30px; display: grid; gap: 14px; }
-  li { display: grid; grid-template-columns: 28px 1fr; align-items: baseline; }
-  li span { font: italic 400 19px/1 var(--serif); color: var(--line); }
+  .lede { margin-top: 6px; color: var(--muted); font-size: 13px; }
+  ol { list-style: none; padding: 0; margin-top: 20px; display: grid; gap: 7px; font-size: 13.5px; }
+  li { display: grid; grid-template-columns: 22px 1fr; align-items: baseline; }
+  li span { font: italic 400 16px/1 var(--serif); color: var(--line); }
   li b { font-weight: 600; color: var(--text); }
-  label { display: block; margin-top: 30px; color: var(--muted); font-size: 12.5px; }
   input {
-    display: block; width: 100%; margin-top: 8px; padding: 13px 16px;
-    background: rgba(4,12,11,.55); color: var(--text);
-    border: 1px solid rgba(127,179,162,.28); border-radius: 10px;
-    font: 15px/1.2 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .12em;
+    display: block; width: 100%; margin-top: 20px; padding: 11px 14px;
+    background: rgba(0,0,0,.35); color: var(--text);
+    border: 1px solid rgba(180,180,190,.22); border-radius: 9px;
+    font: 14px/1.2 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .12em;
     box-shadow: inset 0 1px 3px rgba(0,0,0,.45);
     outline: none; transition: border-color .2s, box-shadow .2s;
     -webkit-user-select: text; user-select: text;
   }
-  input::placeholder { color: rgba(143,167,159,.55); letter-spacing: 0; font-family: var(--sans); }
-  input:focus { border-color: rgba(217,211,195,.6); box-shadow: inset 0 1px 3px rgba(0,0,0,.45), 0 0 0 3px rgba(217,211,195,.12); }
-  .note { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
-  .error { margin-top: 10px; font-size: 12.5px; color: #E9B8A6; min-height: 1em; }
-  .actions { margin-top: auto; display: flex; align-items: center; justify-content: space-between; }
+  input::placeholder { color: rgba(156,156,166,.6); letter-spacing: 0; font-family: var(--sans); }
+  input:focus { border-color: rgba(220,220,224,.55); box-shadow: inset 0 1px 3px rgba(0,0,0,.45), 0 0 0 3px rgba(220,220,224,.1); }
+  .note { margin-top: 8px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .note.error { color: #F0A99A; }
+  .actions { margin-top: 22px; display: flex; align-items: center; justify-content: space-between; }
   button { font: 500 14px/1 var(--sans); cursor: pointer; border: 0; }
   button:focus-visible { outline: 2px solid var(--foil); outline-offset: 3px; }
-  .quiet { background: none; color: var(--muted); padding: 12px 4px; }
+  .quiet { background: none; color: var(--muted); padding: 10px 2px; }
   .quiet:hover { color: var(--text); }
   .foil {
-    padding: 13px 30px; border-radius: 999px; color: #1B2422; letter-spacing: .01em;
-    background: linear-gradient(180deg, #F1EDE3 0%, var(--foil) 48%, #B9B2A1 100%);
+    padding: 10px 24px; border-radius: 999px; color: #1A1A1D; letter-spacing: .01em;
+    background: linear-gradient(180deg, #F7F7F9 0%, var(--foil) 48%, #B3B3BA 100%);
     box-shadow: 0 1px 0 rgba(255,255,255,.5) inset, 0 -1px 0 rgba(0,0,0,.15) inset, 0 8px 24px -8px rgba(0,0,0,.6);
     transition: transform .12s, filter .2s, opacity .2s;
   }
@@ -105,10 +104,8 @@
     <li><span>2</span><div>Name it Claude, then click <b>Generate Token</b></div></li>
     <li><span>3</span><div>Copy the token and paste it below</div></li>
   </ol>
-  <label for="token">Access token</label>
-  <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your token" autofocus>
-  <p class="note">Kept in your Mac's Keychain. Claude never sees it.</p>
-  <p class="error" id="error" role="alert"></p>
+  <input id="token" aria-label="Access token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your token" autofocus>
+  <p class="note" id="note" role="status">Kept in your Mac's Keychain. Claude never sees it.</p>
   <div class="actions">
     <button class="quiet" id="cancel">Cancel</button>
     <button class="foil" id="connect" disabled>Connect</button>
@@ -119,7 +116,7 @@
   const svg = document.querySelector("svg.rosette");
   const NS = "http://www.w3.org/2000/svg";
   // [mean radius, wave height, waves per turn, strands, opacity]
-  const bands = [[262, 16, 15, 18, .30], [200, 13, 12, 16, .28], [142, 10, 9, 14, .24], [88, 8, 7, 12, .2], [40, 6, 5, 10, .16]];
+  const bands = [[262, 16, 15, 18, .24], [200, 13, 12, 16, .22], [142, 10, 9, 14, .19], [88, 8, 7, 12, .16], [40, 6, 5, 10, .13]];
   let order = 0;
   bands.forEach(([R, A, n, strands, op]) => {
     for (let j = 0; j < strands; j++) {
@@ -144,11 +141,14 @@
     const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.canvas;
     if (h) h.postMessage(msg); else console.log("would send", msg.slice(0, 6));
   };
-  input.addEventListener("input", () => { connect.disabled = !input.value.trim(); document.getElementById("error").textContent = ""; });
+  // an error takes the note's place, so the window never changes size
+  const note = document.getElementById("note"), keep = note.textContent;
+  input.addEventListener("input", () => { connect.disabled = !input.value.trim(); note.textContent = keep; note.classList.remove("error"); });
   connect.addEventListener("click", () => {
     const v = input.value.trim();
     if (!/^[A-Za-z0-9~]{20,200}$/.test(v)) {
-      document.getElementById("error").textContent = "That isn't a Canvas token. Copy the long code Canvas shows after Generate Token.";
+      note.textContent = "Not a token. Copy the code shown after Generate Token.";
+      note.classList.add("error");
       return;
     }
     send("OK:" + v);
