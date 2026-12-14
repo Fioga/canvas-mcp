@@ -4,6 +4,7 @@
 # ///
 """Read-only Canvas LMS MCP server (it only writes saved and kept files to ~/Downloads/Canvas, and its index and settings to ~/.cache/canvas-mcp). Token comes from the macOS Keychain; it is only ever sent to CANVAS_BASE_URL."""
 import base64
+import collections
 import fcntl
 import functools
 import io
@@ -750,13 +751,40 @@ def read_office(name: str, data: bytes) -> str:
     return f"# {name}\n\n" + "\n\n".join(f"--- slide {n} ---\n{text[p]}" for n, p in enumerate(paths, 1))
 
 
+def drop_repeats(texts: list[str]) -> tuple[list[str], int]:
+    """Show a block of 6+ lines in a row that recurs on at least 4 pages and 40% of them only the first time: slide
+    templates hide the same ~25 lines of instructions on every page (UvA decks: 54-65% of their text). A line that
+    recurs on its own ("n= 1", "Answer:") or in a short block (answer options) stays. Returns the pages and the characters removed."""
+    seen = collections.Counter(l.strip() for t in texts for l in set(t.splitlines()) if l.strip())
+    # not short lines: a lone "2" can be an exponent or a table cell that text extraction put on its own line
+    common = {l for l, n in seen.items() if n >= max(4, 0.4 * len(texts)) and len(l) >= 4}
+    shown, out, cut = set(), [], 0
+    for t in texts:
+        lines = t.splitlines()
+        again = [l.strip() in common and l.strip() in shown for l in lines]  # shown on an earlier page
+        drop, i = set(), 0
+        while i < len(lines):
+            j = i
+            while j < len(lines) and again[j]:
+                j += 1
+            if j - i >= 6:
+                drop.update(range(i, j))
+            i = max(j, i + 1)
+        cut += sum(len(lines[k]) + 1 for k in drop)
+        out.append("\n".join(l for k, l in enumerate(lines) if k not in drop))
+        shown.update(l.strip() for l in lines)
+    return out, cut
+
+
 def read_pdf(name: str, data: bytes, start_page: int, as_images: bool = False) -> list:
     """Text per page; page images instead if asked, or if the PDF has hardly any text (scans, handwriting)."""
     pdf = pdfium.PdfDocument(data)
     texts = [pdf[i].get_textpage().get_text_range().replace("\r\n", "\n") for i in range(len(pdf))]
     # shortcut: decides for the whole PDF, so a mostly-text PDF with a few scanned pages returns text only
     if not as_images and sum(len(t.strip()) for t in texts) >= 20 * len(texts):
-        return [f"# {name}\n\n" + "\n\n".join(f"--- page {i} ---\n{t}" for i, t in enumerate(texts, 1))]
+        texts, cut = drop_repeats(texts)
+        note = f"(Lines repeated on many pages, such as slide-template text, are shown only the first time.)\n\n" if cut else ""
+        return [f"# {name}\n\n{note}" + "\n\n".join(f"--- page {i} ---\n{t}" for i, t in enumerate(texts, 1))]
     first, n = max(1, start_page), len(pdf)
     last = min(n, first + IMAGE_PAGES - 1)
     if first > n:
@@ -796,6 +824,24 @@ def school_notes() -> str:
     return "".join(f"\n    {n}" for n in notes)
 
 
+def timed(fn):
+    """One line per tool call in the connector's log (Claude's MCP log for this server): which tool, how long, and
+    whether it failed, so a slow answer can be traced. Link query strings (signed downloads) are left out."""
+    @functools.wraps(fn)
+    def run(*args, **kw):
+        t, outcome = time.monotonic(), "ok"
+        try:
+            return fn(*args, **kw)
+        except Exception as e:
+            outcome = f"failed: {short_error(e)}"
+            raise
+        finally:
+            what = ", ".join(f"{k}={v!r}" for k, v in kw.items())[:200]
+            line = f"{time.strftime('%H:%M:%S')} {fn.__name__}({what}) {time.monotonic() - t:.1f}s {outcome}"
+            logging.getLogger("canvas").warning(re.sub(r"\?[^\s'\"]*", "?…", line))
+    return run
+
+
 def for_this_school(fn):
     """Fill in this school's address and notes in a tool's description, so each school's Claude sees its own."""
     fn.__doc__ = fn.__doc__.replace("{BASE}", BASE).rstrip() + school_notes() + "\n"
@@ -803,6 +849,7 @@ def for_this_school(fn):
 
 
 @mcp.tool()
+@timed
 def list_courses() -> list:
     """List the user's active Canvas courses (id, name, course_code)."""
     courses = get("/api/v1/courses", {"enrollment_state": "active"})
@@ -810,6 +857,7 @@ def list_courses() -> list:
 
 
 @mcp.tool()
+@timed
 @for_this_school
 def canvas_get(path: str, params: dict | None = None):
     """Read-only GET on any Canvas REST API path (https://canvas.instructure.com/doc/api/).
@@ -833,6 +881,7 @@ def canvas_get(path: str, params: dict | None = None):
 
 
 @mcp.tool()
+@timed
 def find_files(query: str = "", course_id: int | None = None, refresh: bool = False) -> list:
     """Find course files and pages by name in modules, pages linked from modules, discussion/announcement attachments,
     the Files section and the pages list (where the school lets students see them), across all courses or one.
@@ -906,6 +955,7 @@ def local_time(stamp: str | None) -> str | None:
 
 
 @mcp.tool()
+@timed
 def upcoming(days: int = 14) -> list:
     """Deadlines and to-dos across all courses from today until `days` days ahead, soonest first.
     "due" is already in the user's local time."""
@@ -927,6 +977,7 @@ def upcoming(days: int = 14) -> list:
 
 
 @mcp.tool()
+@timed
 @for_this_school
 def read_file(file_id: int | str, start_page: int = 1, as_images: bool = False):
     """Download a Canvas file and return its contents. Supports PDFs, PowerPoint (.pptx), Word (.docx) and plain-text files.
@@ -975,6 +1026,7 @@ def read_content(f: dict, name: str, data: bytes, start_page: int, as_images: bo
 
 
 @mcp.tool()
+@timed
 def save_file(file_id: int | str | list[int | str], folder: str = "") -> str:
     """Save Canvas files of any type (lecture slides, readers, .pptx, .zip) to ~/Downloads/Canvas/<folder>/ on the user's Mac.
 
@@ -996,6 +1048,7 @@ def save_file(file_id: int | str | list[int | str], folder: str = "") -> str:
 
 
 @mcp.tool()
+@timed
 def keep_files(keep: bool) -> str:
     """Turn the user's course library on or off. On: every file read_file opens is also kept in
     ~/Downloads/Canvas/<course name>/ and opened from there while Canvas reports it unchanged. Off: files are only
@@ -1142,6 +1195,17 @@ if __name__ == "__main__":
         assert out[2].data[:2] == b"\xff\xd8"  # JPEG
         assert sum(isinstance(x, Image) for x in read_pdf("blank.pdf", buf.getvalue(), 11)) == 2
         assert "past the last page" in read_pdf("blank.pdf", buf.getvalue(), 13)[0]
+        # template text hidden on every slide is shown once; lines on a few pages, and all real content, stay
+        tpl = "The UvA template has a number of\nSelect a picture you would like\nWorking with text levels\nLevel Up\nLevel Down\nInsert picture"
+        pages = [f"Slide {i}\n{tpl}\nKey: Y = C + I + G\n2" if i < 3 else f"Slide {i}\n  {tpl}\n2" for i in range(10)]
+        got, cut = drop_repeats(pages)
+        assert got[0] == pages[0] and got[1] == "Slide 1\nKey: Y = C + I + G\n2" and got[5] == "Slide 5\n2", got
+        assert cut == sum(map(len, pages)) - sum(map(len, got)) and cut > 0
+        steps = [f"Step {i}\nn= 1\noutcome:\nPress {i}" for i in range(8)]  # real lines recurring one by one stay
+        assert drop_repeats(steps) == (steps, 0)
+        options = [f"Question {i}\nA. True\nB. False\nC. Both\nD. None of the above" for i in range(8)]  # a short repeated block stays
+        assert drop_repeats(options) == (options, 0)
+        assert drop_repeats(["a\nb", "a\nc", "a\nd"]) == (["a\nb", "a\nc", "a\nd"], 0)  # 3 pages: too few to tell
         assert file_id_from(42) == 42 and file_id_from(" 42 ") == 42
         assert file_id_from("https://canvas.uva.nl/courses/62843/files/16208228?verifier=x&wrap=1") == 16208228
         assert file_id_from("/api/v1/files/7") == 7
@@ -1544,6 +1608,22 @@ if __name__ == "__main__":
         os.environ.pop("TZ") if real_tz is None else os.environ.update(TZ=real_tz)
         time.tzset()
 
+        # the timing log: one line per call, failures included, never a link's signed query string
+        records = []
+        catch = logging.Handler()
+        catch.emit = records.append
+        logging.getLogger("canvas").addHandler(catch)
+        timed(lambda file_id: 1)(file_id="https://x.example/files/1?verifier=SECRET")
+        def broken(file_id):
+            raise RuntimeError("could not fetch https://x.example/f?sig=SECRET")
+        try:
+            timed(broken)(file_id=2)
+        except RuntimeError:
+            pass
+        logging.getLogger("canvas").removeHandler(catch)
+        logged = [r.getMessage() for r in records]
+        assert len(logged) == 2 and "ok" in logged[0] and "broken(file_id=2)" in logged[1] and "failed" in logged[1], logged
+        assert not any("SECRET" in m for m in logged), logged
         import pyexpat
         assert pyexpat.version_info >= (2, 4, 1), pyexpat.EXPAT_VERSION  # expat blocks billion-laughs XML from 2.4.1
         print("selftest ok", pyexpat.EXPAT_VERSION)
