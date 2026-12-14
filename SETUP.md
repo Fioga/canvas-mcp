@@ -48,7 +48,7 @@ If the page has no "New Access Token" button, their school has turned tokens off
 If it says Canvas couldn't be reached, check `CANVAS` with them.
 
 ## 6. Add the connector to Claude
-If `claude mcp get canvas` already finds it, leave it as it is and go to step 7.
+If `claude mcp get canvas` already finds it, leave it as it is and go on to the desktop chat part below.
 Use absolute paths (replace `~` with their home folder):
 ```bash
 claude mcp add -s user canvas -e CANVAS_BASE_URL=CANVAS -- UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py
@@ -63,20 +63,23 @@ Then add it to the desktop chat too (the regular Claude chat, which reads its ow
 /usr/bin/python3 - UV CANVAS <<'EOF'
 import json, os, shutil, sys
 uv, base = sys.argv[1], sys.argv[2]
+if not (os.path.isabs(uv) and os.path.isfile(uv)):  # the app starts it without a shell: no ~, no PATH lookup
+    sys.exit(f"UV must be the full path to uv, like /Users/name/.local/bin/uv (got {uv}). Nothing changed.")
 p = os.path.expanduser("~/Library/Application Support/Claude/claude_desktop_config.json")
 d = {}
 if os.path.exists(p):
-    shutil.copy2(p, p + ".bak")
     with open(p) as f:
         d = json.load(f)
 servers = d.setdefault("mcpServers", {})
 if "canvas" in servers:
     print("already in the desktop chat: left as it is")
     sys.exit()
+if os.path.exists(p):
+    shutil.copy2(p, p + ".bak")
 servers["canvas"] = {"command": uv, "env": {"CANVAS_BASE_URL": base}, "args": ["run", "--quiet", "--locked", "--script",
                      os.path.expanduser("~/.claude/mcp-servers/canvas/server.py")]}
 os.makedirs(os.path.dirname(p), exist_ok=True)
-with open(p + ".tmp", "w") as f:
+with open(os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:  # it may hold other keys
     json.dump(d, f, indent=2)
 os.replace(p + ".tmp", p)
 print("added to the desktop chat")
