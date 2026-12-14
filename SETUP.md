@@ -12,8 +12,9 @@ You are setting this up for the person you are talking to, on their own Mac, wit
 
 **Never accept a Canvas token in the chat.** The token goes only into the window in step 5. If they paste one into the chat anyway, tell them to delete that token in Canvas (Account > Settings, the trash icon next to it) and make a new one in step 5, because the chat keeps a copy.
 
-## 1. Check the Mac
+## 1. Check the Mac, and ask for their Canvas address
 Run `uname -s`. If it is not `Darwin`, stop: this connector only runs on macOS (it keeps the token in the macOS Keychain). Tell them so.
+Ask one question: "Which web address do you open Canvas at?" (for example `canvas.uva.nl`, `canvas.vu.nl`, `yourschool.instructure.com`). Call it `CANVAS`, written as `https://` plus the address with no path, e.g. `https://canvas.vu.nl`. For the University of Amsterdam it is `https://canvas.uva.nl`, the default.
 
 ## 2. uv
 Run `command -v uv || ls ~/.local/bin/uv`. If neither finds it, install it (the official installer from astral.sh, the makers of uv):
@@ -40,20 +41,21 @@ Give it a 5-minute timeout: the first run downloads its libraries. It must end w
 ## 5. Their Canvas token
 Tell them: "Your Canvas settings will open in the browser, with a small window on top. Follow the 3 steps in the window: click + New Access Token, name it Claude, click Generate Token, then copy the token and paste it into the window." Then run this with a 6-minute timeout:
 ```bash
-UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py --setup
+CANVAS_BASE_URL=CANVAS UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py --setup
 ```
 The window waits up to 5 minutes. The command prints one line saying what happened and never prints the token. Pass that line on. If it says cancelled or rejected, help them and run it again. If they're asked to sign in to Canvas first, that's fine: they sign in, then carry on in the window.
-Their university is not the University of Amsterdam? Put `CANVAS_BASE_URL=https://their-canvas-address` in front of this command and add `-e CANVAS_BASE_URL=https://their-canvas-address` to the command in step 6.
+If the page has no "New Access Token" button, their school has turned tokens off for students. Then this connector can't work for them: tell them so, and stop.
+If it says Canvas couldn't be reached, check `CANVAS` with them.
 
 ## 6. Add the connector to Claude
 If `claude mcp get canvas` already finds it, leave it as it is and go to step 7.
 Use absolute paths (replace `~` with their home folder):
 ```bash
-claude mcp add -s user canvas -- UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py
+claude mcp add -s user canvas -e CANVAS_BASE_URL=CANVAS -- UV run --quiet --locked --script ~/.claude/mcp-servers/canvas/server.py
 ```
 If `claude` is not found, add this entry under `"mcpServers"` in `~/.claude.json` yourself, with a backup of the file first and without changing anything else in it:
 ```json
-"canvas": {"type": "stdio", "command": "UV", "args": ["run", "--quiet", "--locked", "--script", "/Users/THEM/.claude/mcp-servers/canvas/server.py"], "env": {}}
+"canvas": {"type": "stdio", "command": "UV", "args": ["run", "--quiet", "--locked", "--script", "/Users/THEM/.claude/mcp-servers/canvas/server.py"], "env": {"CANVAS_BASE_URL": "CANVAS"}}
 ```
 
 ## 7. Finish

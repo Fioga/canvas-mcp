@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from html import unescape
 from html.parser import HTMLParser
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 import pypdfium2 as pdfium
@@ -34,7 +34,6 @@ KEYCHAIN_SERVICE = os.environ.get("CANVAS_KEYCHAIN_SERVICE", "canvas-mcp")
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_SAVE_BYTES = 500 * 1024 * 1024  # saved files never enter Claude's context, so they may be far bigger
 SAVE_DIR = os.path.expanduser("~/Downloads/Canvas")
-STORAGE_SUFFIX = ".canvas-user-content.com"  # where Canvas redirects file downloads to
 HTML_FIELDS = {"body", "message", "description", "syllabus_body"}  # Canvas fields that hold rich-text HTML
 BLOCK_TAGS = {"p", "div", "br", "li", "tr", "ul", "ol", "table", "h1", "h2", "h3", "h4", "h5", "h6"}
 IMAGE_PAGES = 10  # page images per read_file call; each costs roughly 2k tokens
@@ -206,21 +205,22 @@ def is_canvas_url(url: str) -> bool:
     return u.scheme == "https" and u.netloc == urlparse(BASE).netloc
 
 
-def is_storage_url(url: str) -> bool:
-    u = urlparse(url)
-    return u.scheme == "https" and u.netloc.endswith(STORAGE_SUFFIX)
-
-
 def download(url: str, limit: int = MAX_FILE_BYTES) -> bytes:
     """Fetch a Canvas download link: the token goes only to Canvas, the signed redirect is fetched without it."""
     if not is_canvas_url(url):
         raise ValueError("download link is not on the Canvas host")
-    r = httpx.get(url, headers={"Authorization": f"Bearer {keychain_token()}"}, follow_redirects=False, timeout=30)
-    if r.is_redirect:
-        loc = r.headers.get("location", "")
-        if not is_storage_url(loc):
+    auth = {"Authorization": f"Bearer {keychain_token()}"}
+    r = httpx.get(url, headers=auth, follow_redirects=False, timeout=30)
+    for _ in range(5):  # schools differ: some redirect within Canvas first, then to wherever they store files
+        if not r.is_redirect:
+            break
+        loc = urljoin(str(r.url), r.headers.get("location", ""))
+        if is_canvas_url(loc):
+            r = httpx.get(loc, headers=auth, follow_redirects=False, timeout=30)
+        elif urlparse(loc).scheme == "https":
+            r = httpx.get(loc, follow_redirects=True, timeout=120)  # signed storage link: never send the token there
+        else:
             raise RuntimeError(f"unexpected download redirect to {urlparse(loc).netloc or loc!r}")
-        r = httpx.get(loc, follow_redirects=True, timeout=120)
     r.raise_for_status()
     if len(r.content) > limit:
         raise RuntimeError(f"file is larger than {limit // 2**20} MB")
@@ -302,17 +302,18 @@ def page_body(course_id: int, url: str) -> str:
 
 def course_files(course_id: int):
     """Yield (found_in, name, file_id) for files in a course's modules, pages linked from modules,
-    and discussion/announcement attachments."""
-    def topics(params):
+    discussion/announcement attachments, and its Files section where students may list it."""
+    def listing(what, params=None):
         try:
-            return get(f"/api/v1/courses/{course_id}/discussion_topics", params)
+            return get(f"/api/v1/courses/{course_id}/{what}", params)
         except httpx.HTTPStatusError as e:
             if not is_hidden(e):
                 raise
-            return []
-    # start discussions and announcements now: they're slow (~1 s each) and don't depend on the modules
-    lists = [(kind, PAGE_POOL.submit(topics, params))
+            return []  # hidden from students, as UvA does with the Files section
+    # start these now: they're slow (~1 s each) and don't depend on the modules
+    lists = [(kind, PAGE_POOL.submit(listing, "discussion_topics", params))
              for kind, params in (("discussion", {}), ("announcement", {"only_announcements": "true"}))]
+    files = PAGE_POOL.submit(listing, "files")
     try:
         modules = get(f"/api/v1/courses/{course_id}/modules", {"include[]": "items"})
     except httpx.HTTPStatusError as e:
@@ -341,6 +342,8 @@ def course_files(course_id: int):
         for t in future.result():
             for a in t.get("attachments") or []:
                 yield f"{kind}: {t.get('title')}", a.get("display_name", ""), a.get("id")
+    for f in files.result():  # last, so a file also in a module keeps its more telling module location
+        yield "course files", f.get("display_name", ""), f.get("id")
 
 
 # The file index: courses -> [fetched_at, courses]; files -> {course_id: [fetched_at, [(found_in, name, file_id)]]}.
@@ -639,7 +642,7 @@ def canvas_get(path: str, params: dict | None = None):
       /api/v1/users/self/enrollments           (current grades per course)
       /api/v1/courses/:id/students/submissions (params: {"student_ids[]": "self"})
       /api/v1/courses/:id/pages/:url           (a single page works; listing pages is blocked)
-    At UvA, course files, folder file lists, page lists and quizzes are blocked for students: use find_files instead.
+    Many schools block course file lists, page lists and quizzes for students (UvA does): use find_files instead.
     Quiz questions are never readable through the API for students (403): they only show inside an attempt in the browser.
     HTML fields (body, message, description, syllabus_body) come back as plain text.
     To read a file, use read_file; to save one to the user's Mac, use save_file.
@@ -804,9 +807,28 @@ if __name__ == "__main__":
         assert next_link('<https://a/x?page=9>; rel="last"') is None and next_link(None) is None
         assert is_canvas_url(BASE + "/files/1/download?verifier=x")
         assert not is_canvas_url("https://evil.example/files/1") and not is_canvas_url("http://" + urlparse(BASE).netloc + "/x")
-        assert is_storage_url("https://a1-2.cluster215.canvas-user-content.com/x")
-        for bad in ("https://canvas-user-content.com.evil.example/x", "https://evilcanvas-user-content.com/x", "http://a.canvas-user-content.com/x"):
-            assert not is_storage_url(bad), bad
+        # downloads: the token goes to the Canvas host only, whatever storage the school redirects to
+        sent, real_get, real_token = [], httpx.get, keychain_token
+        def fake_get(url, headers=None, **kw):
+            sent.append((urlparse(url).netloc, bool(headers)))
+            hops = {"/files/1/download": "/files/1/download2", "/files/1/download2": "https://files.uni-storage.example/x?sig=1"}
+            path = urlparse(url).path
+            if path in hops:
+                return httpx.Response(302, headers={"location": hops[path]}, request=httpx.Request("GET", url))
+            return httpx.Response(200, content=b"PDF", request=httpx.Request("GET", url))
+        httpx.get, keychain_token = fake_get, lambda: "t"
+        canvas = urlparse(BASE).netloc
+        assert download(BASE + "/files/1/download") == b"PDF"
+        assert sent == [(canvas, True), (canvas, True), ("files.uni-storage.example", False)], sent
+        def plain_http(url, headers=None, **kw):
+            return httpx.Response(302, headers={"location": "http://files.example/x"}, request=httpx.Request("GET", url))
+        httpx.get = plain_http
+        try:
+            download(BASE + "/files/1/download")
+            raise AssertionError("followed a plain-http redirect")
+        except RuntimeError:
+            pass
+        httpx.get, keychain_token = real_get, real_token
         got = html_to_text('<h2>Week&nbsp;5</h2><p>Read <a href="/courses/1/files/42">slides</a></p><ul><li>a</li><li>b</li></ul><script>x()</script><p></p>')
         assert got == "Week 5\n\nRead slides (/courses/1/files/42)\n\n• a\n\n• b", repr(got)
         assert clean_html([{"body": "<p>x</p>", "title": "<p>keep</p>"}]) == [{"body": "x", "title": "<p>keep</p>"}]
@@ -930,6 +952,11 @@ if __name__ == "__main__":
         hits = find_files("week 3 lecture 5 sheets")
         assert hits == [{"course": "C", "course_id": 1, "files": [{"file_id": 7, "name": "sheets.pdf", "found_in": "module: Week 3 > Lecture 5: Cash"}]}], hits
         assert ids("") == [7, 8]
+        fake["/api/v1/courses/1/files"] = [{"display_name": "only-in-files.pdf", "id": 99}, {"display_name": "sheets.pdf", "id": 7}]
+        reset_index()
+        assert ids("only in files") == [99] and find_files("sheets")[0]["files"][0]["found_in"].startswith("module:")
+        del fake["/api/v1/courses/1/files"]
+        reset_index()
         MAX_RESULTS = 1
         assert find_files("") == [{"note": "2 files match, too many to list. Search again with more words and/or a course_id."},
                                   {"course": "C", "course_id": 1, "matching_files": 2}]

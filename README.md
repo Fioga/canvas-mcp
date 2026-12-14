@@ -1,6 +1,6 @@
 # canvas-mcp
 
-A read-only MCP server that lets Claude search, read and download files from Canvas LMS (set up for UvA, `canvas.uva.nl`).
+A read-only MCP server that lets Claude search, read and download files from Canvas LMS. Made at UvA; works with any school's Canvas that lets students make access tokens.
 
 **Tools:** `list_courses`, `upcoming`, `find_files`, `read_file` (PDF, PowerPoint, Word, text, with equations), `save_file` (to `~/Downloads/Canvas`), `canvas_get` (any GET endpoint).
 
@@ -17,6 +17,6 @@ To do it by hand instead, follow [SETUP.md](SETUP.md) yourself.
 ## Notes
 
 - The token lives in your macOS Keychain and is only ever sent to `CANVAS_BASE_URL`; file downloads follow Canvas's redirect without it.
-- Another university's Canvas: set `CANVAS_BASE_URL` (see SETUP.md, step 5).
+- Another university: setup asks for your Canvas address and stores it as `CANVAS_BASE_URL`.
 - Search uses a file index at `~/.cache/canvas-mcp/index.json`, shared by all sessions. It refreshes in the background after 10 minutes; ask for `refresh=True` if something was just uploaded.
 - Self-check (no Canvas access needed): `uv run --script server.py --selftest`
