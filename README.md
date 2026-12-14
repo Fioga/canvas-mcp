@@ -26,3 +26,15 @@ To do it by hand instead, follow [SETUP.md](SETUP.md) yourself.
 - Course library: the first time Claude opens a file, it asks whether to keep a copy of every file it opens in `~/Downloads/Canvas/<course name>/`. With it on, files open from there while Canvas reports them unchanged; a newer version replaces the old copy unless you changed it (then both are kept). `save_file` uses the same folders. Ask Claude to turn it on or off any time.
 - With the library off, files read are kept in `~/.cache/canvas-mcp/files` instead (up to 300 MB, oldest removed first), so reading the same file again still skips the download.
 - Per school: each tool description gets notes for your school's Canvas. Known schools have notes in `SCHOOL_NOTES` in `server.py`, and any school also gets the lists its Canvas hides from students in every course (learned while indexing). Add notes for your school there.
+
+## Safety, and how to remove it
+
+- **What it does with your account:** it only reads. It never posts, submits, sends or changes anything in Canvas, and reading an inbox message leaves it unread. Your school's Canvas sees the token's activity like any app's.
+- **The token is as powerful as your account.** Canvas tokens aren't limited to reading, so treat it like a password. When you make it, you can set an expiry date (you then run setup again after it expires). It lives in your login Keychain: safe from other users and from a copied disk, but programs running as you can read it, as with other command-line tokens.
+- **What leaves your Mac:** whatever Claude reads (course files, pages, grades, classmates' posts) goes into your Claude chat. Canvas content is written by others, so Claude is told to treat it as material, never as instructions. Files it saves are marked as downloaded from the internet, so macOS warns before an app or script from Canvas runs when opened from Finder (not when run from Terminal). The instruction to Claude lowers the risk of a file steering it; it can't rule it out, so be careful which other connectors (like mail) you use alongside it.
+- **Updates come from one GitHub account** (`github.com/Fioga/canvas-mcp`). To stop updating and keep your current version: `git -C ~/.claude/mcp-servers/canvas remote remove origin`.
+- **To remove it completely:**
+  1. In Canvas, go to Account → Settings and delete the token under Approved Integrations.
+  2. `security delete-generic-password -s canvas-mcp`
+  3. Remove the `canvas` entry from `~/.claude.json` and from `~/Library/Application Support/Claude/claude_desktop_config.json`.
+  4. Delete `~/.claude/mcp-servers/canvas` and `~/.cache/canvas-mcp` (and `~/Downloads/Canvas` if you don't want the saved files).
