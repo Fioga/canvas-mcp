@@ -28,7 +28,8 @@ import pypdfium2 as pdfium
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import Icon
 
-BASE = os.environ.get("CANVAS_BASE_URL", "https://canvas.uva.nl").rstrip("/")
+DEFAULT_BASE = "https://canvas.uva.nl"
+BASE = os.environ.get("CANVAS_BASE_URL", DEFAULT_BASE).rstrip("/")
 MAX_PAGES = 10
 KEYCHAIN_SERVICE = os.environ.get("CANVAS_KEYCHAIN_SERVICE", "canvas-mcp")
 MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -99,7 +100,8 @@ def keychain_token() -> str:
         capture_output=True, text=True,
     )
     if r.returncode != 0 or not r.stdout.strip():
-        raise RuntimeError(f"No Canvas token yet. Run: uv run --script {os.path.abspath(__file__)} --setup")
+        school = "" if BASE == DEFAULT_BASE else f"CANVAS_BASE_URL={BASE} "
+        raise RuntimeError(f"No Canvas token yet. Run: {school}uv run --script {os.path.abspath(__file__)} --setup")
     return r.stdout.strip()
 
 
@@ -126,6 +128,21 @@ def token_owner(token: str) -> str:
     return r.json().get("name", "?")
 
 
+def canvas_address_problem() -> str | None:
+    """Why BASE isn't a reachable Canvas, or None. Asked without a token: Canvas answers 401 with realm "canvas-lms"."""
+    if not BASE.startswith("https://") or urlparse(BASE).path not in ("", "/"):
+        return f"The Canvas address must look like https://canvas.school.edu, with nothing after it (got {BASE})."
+    try:
+        r = httpx.get(BASE + "/api/v1/users/self", timeout=20)
+    except httpx.HTTPError as e:
+        return f"Couldn't reach {BASE} ({type(e).__name__}). Check the address and the internet connection."
+    if r.status_code == 401 and "canvas-lms" in r.headers.get("www-authenticate", ""):
+        return None
+    if r.is_redirect:
+        return f"{BASE} redirects to {urlparse(r.headers.get('location', '')).netloc or '?'}: use the address Canvas itself opens at."
+    return f"{BASE} doesn't answer like Canvas (HTTP {r.status_code}). Check the address: it's the one Canvas opens at in the browser."
+
+
 def setup() -> int:
     """First run: ask for a Canvas token in a dialog, check it with Canvas, keep it in the Keychain. Never prints it."""
     if sys.platform != "darwin":
@@ -136,6 +153,10 @@ def setup() -> int:
         return 0
     except (RuntimeError, httpx.HTTPError):
         keychain_token.cache_clear()  # none saved, or it stopped working: ask for a new one
+    problem = canvas_address_problem()  # before they make a token for nothing
+    if problem:
+        print(problem + " Nothing saved.")
+        return 1
     token = ask_token()
     if not token:
         print("Cancelled: no token saved. Run --setup again to retry.")
@@ -176,6 +197,8 @@ def _fetch(client, url: str, **kw) -> httpx.Response:
 def canvas_client() -> httpx.Client:
     """One client for the whole server: it keeps connections open, so requests skip a new TLS handshake each.
     Thread-safe; its pool caps how many requests reach Canvas at once."""
+    if not BASE.startswith("https://"):
+        raise RuntimeError(f"CANVAS_BASE_URL must start with https:// (got {BASE}): the token must never travel unencrypted")
     return httpx.Client(headers={"Authorization": f"Bearer {keychain_token()}"}, timeout=30,
                         limits=httpx.Limits(max_connections=24, max_keepalive_connections=24))
 
@@ -652,8 +675,8 @@ def canvas_get(path: str, params: dict | None = None):
 
 @mcp.tool()
 def find_files(query: str = "", course_id: int | None = None, refresh: bool = False) -> list:
-    """Find course files by name in modules, pages linked from modules, and discussion/announcement attachments,
-    across all courses or one.
+    """Find course files by name in modules, pages linked from modules, discussion/announcement attachments
+    and the Files section (where the school lets students list it), across all courses or one.
 
     query: words that must all appear in the file name or its found_in (module name and section header),
     case-insensitive, so "week 3" or "lecture 5" works; empty lists every file. Each file is listed once.
@@ -807,6 +830,31 @@ if __name__ == "__main__":
         assert next_link('<https://a/x?page=9>; rel="last"') is None and next_link(None) is None
         assert is_canvas_url(BASE + "/files/1/download?verifier=x")
         assert not is_canvas_url("https://evil.example/files/1") and not is_canvas_url("http://" + urlparse(BASE).netloc + "/x")
+        # setup checks the school's address before asking for a token
+        def answer(code, **headers):
+            return lambda url, **kw: httpx.Response(code, headers=headers, request=httpx.Request("GET", url))
+        real_get, real_base = httpx.get, BASE
+        httpx.get = answer(401, **{"www-authenticate": 'Bearer realm="canvas-lms"'})
+        assert canvas_address_problem() is None
+        httpx.get = answer(301, location="https://www.uni.example/x")
+        assert "redirects to www.uni.example" in canvas_address_problem()
+        httpx.get = answer(404)
+        assert "doesn't answer like Canvas (HTTP 404)" in canvas_address_problem()
+        def offline(url, **kw):
+            raise httpx.ConnectError("no route")
+        httpx.get = offline
+        assert "Couldn't reach" in canvas_address_problem()
+        for bad in ("http://canvas.uni.example", "https://canvas.uni.example/courses"):
+            BASE = bad
+            assert "must look like" in canvas_address_problem()
+        BASE = "http://canvas.uni.example"
+        try:
+            canvas_client.__wrapped__()
+            raise AssertionError("made a client for plain http")
+        except RuntimeError:
+            pass
+        BASE, httpx.get = real_base, real_get
+
         # downloads: the token goes to the Canvas host only, whatever storage the school redirects to
         sent, real_get, real_token = [], httpx.get, keychain_token
         def fake_get(url, headers=None, **kw):
