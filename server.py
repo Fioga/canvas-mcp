@@ -109,30 +109,7 @@ TOKEN_TITLE = "Connect Canvas to Claude"
 TOKEN_STEPS = ("Your Canvas settings just opened in your browser.\n\n"
                "1.  Click  + New Access Token\n2.  Name it Claude, then click Generate Token\n"
                "3.  Copy the token and paste it below\n\nIt goes straight into your Mac's Keychain. Claude never sees it.")
-# A native macOS alert with your icon and a hidden-input field (JavaScript for Automation, built into macOS).
-TOKEN_WINDOW = """ObjC.import('Cocoa');
-function run(argv) {
-  const [title, info, iconPath] = argv;
-  const app = $.NSApplication.sharedApplication;
-  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
-  // a bare Cocoa process has no Edit menu, and Cmd+V goes through it
-  const bar = $.NSMenu.alloc.init, holder = $.NSMenuItem.alloc.init, edit = $.NSMenu.alloc.initWithTitle('Edit');
-  [['Cut', 'cut:', 'x'], ['Copy', 'copy:', 'c'], ['Paste', 'paste:', 'v'], ['Select All', 'selectAll:', 'a']]
-    .forEach(([t, a, k]) => edit.addItemWithTitleActionKeyEquivalent(t, a, k));
-  holder.setSubmenu(edit); bar.addItem(holder); app.setMainMenu(bar);
-  const alert = $.NSAlert.alloc.init;
-  alert.messageText = title; alert.informativeText = info;
-  alert.addButtonWithTitle('Connect'); alert.addButtonWithTitle('Cancel');
-  const img = $.NSImage.alloc.initWithContentsOfFile(iconPath);
-  if (!img.isNil()) alert.icon = img;
-  const field = $.NSSecureTextField.alloc.initWithFrame($.NSMakeRect(0, 0, 320, 24));
-  field.placeholderString = 'Paste your Canvas token';
-  alert.accessoryView = field;
-  alert.window.initialFirstResponder = field;
-  app.activateIgnoringOtherApps(true);
-  return alert.runModal == $.NSAlertFirstButtonReturn ? 'OK:' + field.stringValue.js : 'CANCEL';
-}"""
-# Plain system dialog, used only if the window above fails to open.
+# Plain system dialog, used only if the designed window fails to open.
 TOKEN_DIALOG = ('on run argv\nactivate\nreturn text returned of (display dialog (item 2 of argv) default answer "" '
                 'with hidden answer with title (item 1 of argv) buttons {"Cancel", "Connect"} default button "Connect" '
                 'giving up after (item 3 of argv as integer))\nend run')
@@ -141,10 +118,10 @@ TOKEN_DIALOG = ('on run argv\nactivate\nreturn text returned of (display dialog 
 def ask_token(wait: int = 300) -> str:
     """The token, pasted into a hidden-input macOS window ("" if cancelled or left for `wait` seconds).
     It never reaches the chat."""
-    icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
-    try:
-        r = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", TOKEN_WINDOW, TOKEN_TITLE, TOKEN_STEPS, icon],
-                           capture_output=True, text=True, timeout=wait)
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:  # the designed window: token_window.html in a native window (token_window.js)
+        r = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", os.path.join(here, "token_window.js"),
+                            os.path.join(here, "token_window.html")], capture_output=True, text=True, timeout=wait)
         if r.stdout.startswith("OK:"):
             return r.stdout[3:].strip()
         if r.stdout.strip() == "CANCEL":
