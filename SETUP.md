@@ -8,7 +8,7 @@ You are setting this up for the person you are talking to, on their own Mac, wit
 - approve your commands when Claude asks for permission;
 - the Canvas token: a few clicks on a page that opens for them, and one paste into a small window (step 5);
 - only if needed: click Install when macOS offers developer tools (step 3);
-- at the end, open a new Claude session.
+- at the end, quit and reopen the Claude app.
 
 **Never accept a Canvas token in the chat.** The token goes only into the window in step 5. If they paste one into the chat anyway, tell them to delete that token in Canvas (Account > Settings, the trash icon next to it) and make a new one in step 5, because the chat keeps a copy.
 
@@ -58,8 +58,34 @@ If `claude` is not found, add this entry under `"mcpServers"` in `~/.claude.json
 "canvas": {"type": "stdio", "command": "UV", "args": ["run", "--quiet", "--locked", "--script", "/Users/THEM/.claude/mcp-servers/canvas/server.py"], "env": {"CANVAS_BASE_URL": "CANVAS"}}
 ```
 
+Then add it to the desktop chat too (the regular Claude chat, which reads its own config file). Run this as it is, with `UV` and `CANVAS` filled in; it keeps a backup and changes nothing else in the file:
+```bash
+/usr/bin/python3 - UV CANVAS <<'EOF'
+import json, os, shutil, sys
+uv, base = sys.argv[1], sys.argv[2]
+p = os.path.expanduser("~/Library/Application Support/Claude/claude_desktop_config.json")
+d = {}
+if os.path.exists(p):
+    shutil.copy2(p, p + ".bak")
+    with open(p) as f:
+        d = json.load(f)
+servers = d.setdefault("mcpServers", {})
+if "canvas" in servers:
+    print("already in the desktop chat: left as it is")
+    sys.exit()
+servers["canvas"] = {"command": uv, "env": {"CANVAS_BASE_URL": base}, "args": ["run", "--quiet", "--locked", "--script",
+                     os.path.expanduser("~/.claude/mcp-servers/canvas/server.py")]}
+os.makedirs(os.path.dirname(p), exist_ok=True)
+with open(p + ".tmp", "w") as f:
+    json.dump(d, f, indent=2)
+os.replace(p + ".tmp", p)
+print("added to the desktop chat")
+EOF
+```
+If it fails (for example the file isn't valid JSON), don't edit the file by hand: tell them the desktop chat part didn't work, and that the Code tab still does.
+
 ## 7. Finish
-Tell them it's done, and that it works in any new Code session: open one and ask something like "what's due this week on Canvas?" or "find the week 1 lecture slides". The connector shows up as "canvas". (This session can't see it yet.)
+Tell them it's done. It works in a new Code session, and in the regular desktop chat after they quit the Claude app (Cmd+Q, which also ends this session) and open it again. Then they can ask something like "what's due this week on Canvas?" or "find the week 1 lecture slides". The connector shows up as "canvas". Say the quit-and-reopen part last, after the three things below.
 Then tell them these three things, in plain words:
 - It updates itself from one GitHub account (github.com/Fioga/canvas-mcp). To stop that and keep the current version: `git -C ~/.claude/mcp-servers/canvas remote remove origin`.
 - The Canvas token works like their password for Canvas: the connector only reads, but anyone holding the token could do more. If they ever want to stop, deleting the token in Canvas (Account > Settings) cuts it off at once.
